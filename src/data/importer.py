@@ -54,13 +54,29 @@ class CSVImporter:
 
     @staticmethod
     def _parse_money(value) -> float:
-        """Converte stringhe tipo '$1,264.09' o '-' in float."""
+        """Converte stringhe tipo '$1,264.09', '1.264,09 EUR', '12,50' o '-' in float."""
         if pd.isna(value):
             return 0.0
         s = str(value).strip()
         if s in ('', '-', 'nan', 'None'):
             return 0.0
-        s = re.sub(r'[^0-9.\-]', '', s)
+        s = re.sub(r'[^0-9.,\-]', '', s)
+        if not s or s == '-':
+            return 0.0
+        if ',' in s and '.' in s:
+            if s.rfind(',') > s.rfind('.'):
+                s = s.replace('.', '').replace(',', '.')
+            else:
+                s = s.replace(',', '')
+        elif ',' in s:
+            if s.count(',') == 1:
+                before, after = s.split(',', 1)
+                if len(after) != 3 or before.lstrip('-') == '0':
+                    s = s.replace(',', '.')
+                else:
+                    s = s.replace(',', '')
+            else:
+                s = s.replace(',', '')
         try:
             return float(s)
         except ValueError:
@@ -88,14 +104,13 @@ class CSVImporter:
         rows = []
         for _, row in df.iterrows():
             amount = pd.to_numeric(row.get('Amount'), errors='coerce')
-            if pd.isna(amount):
+            if pd.isna(amount) or amount == 0:
                 continue
 
-            currency = str(row.get('Currency', '')).strip()
+            currency = str(row.get('Currency', '')).strip().upper()
             to_currency = row.get('To Currency')
             to_amount = pd.to_numeric(row.get('To Amount'), errors='coerce')
-            native_usd = pd.to_numeric(row.get('Native Amount (in USD)'), errors='coerce')
-            native_usd = 0.0 if pd.isna(native_usd) else native_usd
+            native_usd = abs(cls._parse_money(row.get('Native Amount (in USD)')))
 
             date = row.get('Timestamp (UTC)')
             description = str(row.get('Transaction Description', '') or '')
@@ -105,8 +120,8 @@ class CSVImporter:
 
             has_second_leg = (
                 pd.notna(to_currency) and str(to_currency).strip() != ''
-                and str(to_currency).strip() != currency
-                and not pd.isna(to_amount)
+                and str(to_currency).strip().upper() != currency
+                and not pd.isna(to_amount) and to_amount != 0
             )
 
             if has_second_leg:
@@ -121,7 +136,7 @@ class CSVImporter:
                 qty_buy = abs(to_amount)
                 price_buy = (native_usd / qty_buy) if qty_buy else 0.0
                 rows.append({
-                    'Date (UTC+1:00)': date, 'Token': str(to_currency).strip(), 'Type': 'buy',
+                    'Date (UTC+1:00)': date, 'Token': str(to_currency).strip().upper(), 'Type': 'buy',
                     'Amount': qty_buy, 'Price': price_buy, 'Fee': 0.0,
                     'Notes': notes, 'Original Currency': 'USD'
                 })
@@ -194,11 +209,11 @@ class CSVImporter:
                 continue
 
             in_amount = pd.to_numeric(row.get('Input Amount'), errors='coerce')
-            if pd.isna(in_amount):
+            if pd.isna(in_amount) or in_amount == 0:
                 continue
 
-            in_token = str(row.get('Input Currency', '') or '').strip()
-            out_token = str(row.get('Output Currency', '') or '').strip()
+            in_token = str(row.get('Input Currency', '') or '').strip().upper()
+            out_token = str(row.get('Output Currency', '') or '').strip().upper()
             if out_token == '-':
                 out_token = ''
 
@@ -209,9 +224,9 @@ class CSVImporter:
                     continue
 
             out_amount = pd.to_numeric(row.get('Output Amount'), errors='coerce')
-            usd_value = cls._parse_money(row.get('USD Equivalent'))
-            fee = cls._parse_money(row.get('Fee'))
-            fee_currency = str(row.get('Fee Currency', '') or '').strip()
+            usd_value = abs(cls._parse_money(row.get('USD Equivalent')))
+            fee = abs(cls._parse_money(row.get('Fee')))
+            fee_currency = str(row.get('Fee Currency', '') or '').strip().upper()
             if fee_currency == '-':
                 fee_currency = ''
 
@@ -220,7 +235,7 @@ class CSVImporter:
             date = row.get('Date / Time (UTC)')
 
             is_conversion = (
-                out_token != '' and out_token != in_token and not pd.isna(out_amount)
+                out_token != '' and out_token != in_token and not pd.isna(out_amount) and out_amount != 0
             )
 
             if is_conversion:
@@ -255,33 +270,11 @@ class CSVImporter:
 
         return pd.DataFrame(rows, columns=cls.FINAL_COLUMNS)
 
-    # Type esclusi dall'import: non spostano davvero un possesso tassabile
-    # (burn, transazioni fallite). DEPOSIT/WITHDRAWAL NON sono esclusi: vanno
-    # trattati come buy/sell (vedi sotto) altrimenti un deposito seguito da
-    # uno scambio/prelievo genera una "perdita fantasma" di quantita', perche'
-    # l'uscita verrebbe contata senza la relativa entrata.
     YOUHODLER_EXCLUDED_TYPES = {'BURNT'}
 
     @classmethod
     def _parse_youhodler(cls, df: pd.DataFrame) -> pd.DataFrame:
-        """
-        Parser dedicato per l'export CSV di YouHodler.
-
-        - 'status' != SUCCESS: transazione mai andata a buon fine, scartata.
-        - EXCHANGE (conversion_ticker/conversion_amount valorizzati): genera
-          due righe (sell + buy) come per Crypto.com/Nexo, controvalore da
-          'amount_usd'.
-        - MINER_CLAIM_BLOCK / SAVING_EARN / REWARD_EARN: ricompense
-          accreditate a costo di carico zero (Price=0): l'intera plusvalenza
-          viene tassata alla vendita, senza doppia tassazione come reddito.
-        - HOLD / UNHOLD: blocco/sblocco di fondi (staking lock), trattati
-          come sell/buy della stessa quantita' al controvalore del momento:
-          si compensano quando la posizione si sblocca.
-        - DEPOSIT / WITHDRAWAL: trattati come buy/sell al controvalore reale
-          (come 'Top up Crypto'/'Withdrawal' di Nexo), cosi' un deposito e il
-          successivo prelievo/scambio si compensano correttamente.
-        - BURNT: esclusa (vedi YOUHODLER_EXCLUDED_TYPES).
-        """
+        """Parser dedicato per l'export CSV di YouHodler."""
         rows = []
         for _, row in df.iterrows():
             if str(row.get('status', '')).strip().upper() != 'SUCCESS':
@@ -296,8 +289,8 @@ class CSVImporter:
                 continue
 
             ticker = str(row.get('ticker', '')).strip().upper()
-            amount_usd = cls._parse_money(row.get('amount_usd'))
-            fee = cls._parse_money(row.get('fee'))
+            amount_usd = abs(cls._parse_money(row.get('amount_usd')))
+            fee = abs(cls._parse_money(row.get('fee')))
             date = row.get('created_at')
             notes = tx_type
 
@@ -345,12 +338,12 @@ class CSVImporter:
                 })
                 continue
 
-            if tx_type in ('DEPOSIT', 'WITHDRAWAL'):
+            if tx_type in ('DEPOSIT', 'WITHDRAWAL', 'BUY', 'SELL'):
                 qty = abs(amount)
                 price = (amount_usd / qty) if qty else 0.0
                 rows.append({
                     'Date (UTC+1:00)': date, 'Token': ticker,
-                    'Type': 'buy' if tx_type == 'DEPOSIT' else 'sell',
+                    'Type': 'buy' if tx_type in ('DEPOSIT', 'BUY') else 'sell',
                     'Amount': qty, 'Price': price, 'Fee': fee,
                     'Notes': notes, 'Original Currency': 'USD'
                 })
@@ -392,14 +385,14 @@ class CSVImporter:
         if col_price and 'USD' in col_price.upper():
             detected_currency = 'USD'
 
-        df = df.rename(columns=rename_dict)
+        df = df.rename(columns=rename_dict).copy()
 
         if 'Token' not in df.columns:
             df['Token'] = os.path.basename(file_path).split('.')[0].upper()
         if 'Price' not in df.columns:
-            df['Price'] = 0
+            df['Price'] = 0.0
         if 'Fee' not in df.columns:
-            df['Fee'] = 0
+            df['Fee'] = 0.0
         if 'Notes' not in df.columns:
             df['Notes'] = ""
 
@@ -407,9 +400,7 @@ class CSVImporter:
 
         for col in ['Amount', 'Price', 'Fee']:
             if col in df.columns:
-                val_str = df[col].astype(str).replace(['nan', 'None', ''], '0')
-                val_str = val_str.str.replace(',', '', regex=False)
-                df[col] = pd.to_numeric(val_str, errors='coerce').fillna(0)
+                df[col] = df[col].map(cls._parse_money)
 
         df['Notes'] = df['Notes'].fillna("").astype(str)
 
@@ -430,6 +421,19 @@ class CSVImporter:
         return df[cls.FINAL_COLUMNS]
 
     @classmethod
+    def _read_csv_flexible(cls, file_path: str) -> Optional[pd.DataFrame]:
+        """Legge un CSV provando separatori ed encoding piu' comuni."""
+        for encoding in ('utf-8-sig', 'utf-8', 'latin-1'):
+            for sep in (',', ';', '\t'):
+                try:
+                    df = pd.read_csv(file_path, sep=sep, encoding=encoding)
+                    if not df.empty and len(df.columns) > 1:
+                        return df
+                except Exception:
+                    continue
+        return None
+
+    @classmethod
     def import_from_csv(cls, file_paths: List[str]) -> List[pd.DataFrame]:
         """
         Import transactions from multiple CSV files.
@@ -443,12 +447,8 @@ class CSVImporter:
         dfs = []
         for file_path in file_paths:
             try:
-                try:
-                    df = pd.read_csv(file_path)
-                except Exception:
-                    df = pd.read_csv(file_path, sep=';')
-
-                if df.empty or len(df.columns) <= 1:
+                df = cls._read_csv_flexible(file_path)
+                if df is None:
                     continue
 
                 df.columns = [c.strip() for c in df.columns]

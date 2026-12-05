@@ -11,6 +11,39 @@ from .models import Transaction, CurrentData
 from utils.dates import parse_dates_safe
 
 
+def _parse_numeric_series(series: pd.Series) -> pd.Series:
+    """Converte una serie numerica gestendo sia separatori US (1,234.56) che EU (12,50)."""
+    if pd.api.types.is_numeric_dtype(series):
+        return pd.to_numeric(series, errors='coerce').fillna(0).round(8)
+
+    def _conv(val):
+        if pd.isna(val):
+            return 0.0
+        s = str(val).strip()
+        if s in ('', '-', 'nan', 'None'):
+            return 0.0
+        if ',' in s and '.' in s:
+            if s.rfind(',') > s.rfind('.'):
+                s = s.replace('.', '').replace(',', '.')
+            else:
+                s = s.replace(',', '')
+        elif ',' in s:
+            if s.count(',') == 1:
+                before, after = s.split(',', 1)
+                if len(after) != 3 or before.lstrip('-') == '0':
+                    s = s.replace(',', '.')
+                else:
+                    s = s.replace(',', '')
+            else:
+                s = s.replace(',', '')
+        try:
+            return float(s)
+        except ValueError:
+            return 0.0
+
+    return series.map(_conv).round(8)
+
+
 class TransactionDatabase:
     """
     Manages transaction data stored in a CSV file.
@@ -57,26 +90,30 @@ class TransactionDatabase:
             'Price (USD)': 'Price',
             'Total value (USD)': 'Total value'
         }
-        df = df.rename(columns=rename_map)
+        df = df.rename(columns=rename_map).copy()
         
         # Add missing columns
         if 'Price' not in df.columns:
             df['Price'] = 0.0
+        if 'Fee' not in df.columns:
+            df['Fee'] = 0.0
         if 'Date (UTC+1:00)' in df.columns:
             df['Date (UTC+1:00)'] = parse_dates_safe(df['Date (UTC+1:00)'])
+        if 'Token' in df.columns:
+            df['Token'] = df['Token'].fillna("").astype(str).str.strip().str.upper()
+        if 'Type' in df.columns:
+            df['Type'] = df['Type'].fillna("").astype(str).str.strip().str.lower()
         if 'Original Currency' not in df.columns:
             df['Original Currency'] = 'EUR'
+        else:
+            df['Original Currency'] = df['Original Currency'].fillna('EUR').astype(str).str.strip().str.upper()
         if 'Notes' not in df.columns:
             df['Notes'] = ""
         
         # Clean numeric columns
-        numeric_cols = ['Amount', 'Price', 'Fee']
-        for col in numeric_cols:
+        for col in ('Amount', 'Price', 'Fee'):
             if col in df.columns:
-                if df[col].dtype == object:
-                    df[col] = df[col].astype(str).str.replace(',', '', regex=False)
-                df[col] = pd.to_numeric(df[col], errors='coerce').fillna(0)
-                df[col] = df[col].round(8)
+                df[col] = _parse_numeric_series(df[col])
         
         df['Notes'] = df['Notes'].fillna("").astype(str)
         
@@ -90,7 +127,7 @@ class TransactionDatabase:
             return row['Notes']
         
         df['Notes'] = df.apply(auto_tag_zero_cost, axis=1)
-        return df
+        return df.reset_index(drop=True)
     
     def save(self) -> bool:
         """Save the current DataFrame to CSV."""
@@ -113,15 +150,16 @@ class TransactionDatabase:
         Returns:
             int: Number of rows added.
         """
-        # Clean the new DataFrame (parses dates, normalizes numeric columns, etc.)
         new_df = self._clean_dataframe(new_df)
 
         if self.df is None:
-            self.df = new_df.sort_values(by='Date (UTC+1:00)', ascending=False)
-            return len(new_df)
+            self.df = new_df.sort_values(
+                by='Date (UTC+1:00)', ascending=False, kind='stable'
+            ).reset_index(drop=True)
+            return len(self.df)
 
-        # Combine and remove duplicates
-        combined = pd.concat([self.df, new_df]).drop_duplicates(
+        # Combine and remove duplicates with fresh unique indices
+        combined = pd.concat([self.df, new_df], ignore_index=True).drop_duplicates(
             subset=['Date (UTC+1:00)', 'Token', 'Type', 'Amount', 'Notes'],
             keep='first'
         )
@@ -131,7 +169,10 @@ class TransactionDatabase:
         
         # Sort by date (newest first)
         if 'Date (UTC+1:00)' in self.df.columns:
-            self.df = self.df.sort_values(by='Date (UTC+1:00)', ascending=False)
+            self.df = self.df.sort_values(
+                by='Date (UTC+1:00)', ascending=False, kind='stable'
+            )
+        self.df = self.df.reset_index(drop=True)
         
         return rows_added
     

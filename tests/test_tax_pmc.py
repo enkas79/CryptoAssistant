@@ -44,3 +44,18 @@ def test_pmc_selezionabile_via_setter_e_summary():
 def test_default_italia_resta_lifo():
     calc = TaxCalculator(country_code="IT")
     assert calc.rule.cost_basis_method == "LIFO"
+
+
+def test_pmc_azzera_il_ciclo_quando_la_posizione_si_chiude():
+    df = _df([
+        ["2024-01-10", "BTC", "buy", 1.0, 100.0, 0.0, "EUR"],
+        ["2024-02-10", "BTC", "sell", 1.0, 200.0, 0.0, "EUR"],  # chiude a zero (gain 100)
+        ["2025-01-10", "BTC", "buy", 1.0, 500.0, 0.0, "EUR"],   # nuovo ciclo: PMC=500, non (100+500)/2
+        ["2025-06-10", "BTC", "sell", 1.0, 600.0, 0.0, "EUR"],  # gain 2025 = 100
+    ])
+    calc = TaxCalculator(country_code="IT", cost_basis_method="PMC")
+
+    result = calc.calculate_taxes(df, 2025)
+
+    assert result.capital_gain == pytest.approx(100.0)
+

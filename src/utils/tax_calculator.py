@@ -12,8 +12,8 @@ import pandas as pd
 # sul valore di fine periodo, rapportato ai giorni di detenzione e alla quota.
 IVAFE_RATE = 0.002
 
-from data.models import Transaction
 from data.tax_rules import TaxRule, TaxCalculationResult, TaxRulesManager
+from utils.currency import lookup_rate_for_date
 
 
 @dataclass
@@ -144,14 +144,8 @@ class TaxCalculator:
         self.historical_rates = historical_rates
 
     def _rate_for_date(self, date_obj) -> float:
-        """Get the USD->EUR rate for a given date, falling back to live_rate."""
-        try:
-            date_str = date_obj.strftime("%Y-%m-%d")
-            if date_str in self.historical_rates:
-                return self.historical_rates[date_str]
-        except Exception:
-            pass
-        return self.live_rate
+        """Get the USD->EUR rate for a given date, falling back to prior business days then live_rate."""
+        return lookup_rate_for_date(self.historical_rates, date_obj, self.live_rate)
 
     def _normalize_to_eur(self, df: pd.DataFrame) -> pd.DataFrame:
         """
@@ -244,7 +238,10 @@ class TaxCalculator:
         # Applica il metodo di abbinamento lotti sull'intero storico (cosi' i lotti
         # gia' consumati negli anni precedenti non vengono riutilizzati), poi tiene
         # solo le vendite effettivamente avvenute nell'anno selezionato.
-        eventi_storico: List[TaxableEvent] = self._apply_cost_basis(df_storico)
+        unmatched_by_token: Dict[str, float] = {}
+        eventi_storico: List[TaxableEvent] = self._apply_cost_basis(
+            df_storico, unmatched_out=unmatched_by_token, year_filter=year
+        )
         taxable_events = [
             e for e in eventi_storico
             if isinstance(e.date, datetime) and e.date.year == year
@@ -266,7 +263,8 @@ class TaxCalculator:
         # Calculate stamp duty (for Italy: EUR 2 per transaction over EUR 5.000)
         stamp_duty = 0.0
         if self.rule.stamp_duty > 0:
-            for _, row in df_anno[df_anno['Type'] == 'sell'].iterrows():
+            is_sell_anno = df_anno['Type'].astype(str).str.lower() == 'sell'
+            for _, row in df_anno[is_sell_anno].iterrows():
                 transaction_value = row['Amount'] * row['Price']
                 if transaction_value > self.rule.stamp_duty_threshold:
                     stamp_duty += self.rule.stamp_duty
@@ -274,7 +272,7 @@ class TaxCalculator:
         # Check if declaration is required (for Italy: portfolio > EUR 15.000);
         # richiede lo storico completo, non solo le transazioni dell'anno.
         portfolio_value = self._calculate_portfolio_value(df_storico, year)
-        declaration_required = portfolio_value > self.rule.declaration_threshold
+        declaration_required = bool(portfolio_value > self.rule.declaration_threshold)
         
         # Prepare notes
         notes = []
@@ -288,6 +286,12 @@ class TaxCalculator:
         if minusvalenze > 0:
             notes.append(
                 f"Minusvalenze dell'anno compensate con le plusvalenze: €{minusvalenze:,.2f}."
+            )
+
+        if unmatched_by_token:
+            dettagli = ", ".join(f"{t} ({q:.6f})" for t, q in sorted(unmatched_by_token.items()))
+            notes.append(
+                f"Attenzione: vendite superiori ai lotti d'acquisto disponibili (storico incompleto) per: {dettagli}."
             )
 
         if capital_gain <= threshold:
@@ -327,7 +331,12 @@ class TaxCalculator:
             all_transactions=all_transactions
         )
     
-    def _apply_cost_basis(self, df: pd.DataFrame) -> List[TaxableEvent]:
+    def _apply_cost_basis(
+        self,
+        df: pd.DataFrame,
+        unmatched_out: Optional[Dict[str, float]] = None,
+        year_filter: Optional[int] = None,
+    ) -> List[TaxableEvent]:
         """
         Abbina acquisti e vendite col metodo previsto dalla regola nazionale
         (`cost_basis_method`: "LIFO" per l'Italia, "FIFO" altrove).
@@ -336,52 +345,65 @@ class TaxCalculator:
         non ancora valorizzati) NON sono cessioni/acquisti a titolo oneroso:
         vengono ignorate sia come lotti sia come realizzo. Vanno valorizzate a
         parte (vedi `zero_price_rows`).
-
-        Args:
-            df (pd.DataFrame): Transazioni (Price/Fee già normalizzati in EUR).
-
-        Returns:
-            List[TaxableEvent]: Eventi tassabili (vendite con lotti abbinati).
         """
         method = self._cost_basis_method().upper()
         taxable_events: List[TaxableEvent] = []
 
         for token in df['Token'].unique():
-            token_df = df[df['Token'] == token].sort_values('Date (UTC+1:00)')
+            token_df = df[df['Token'] == token].sort_values('Date (UTC+1:00)', kind='stable')
             token_df = token_df[token_df['Price'] > 0]
-
-            buy_list = token_df[token_df['Type'] == 'buy'].to_dict('records')
-            sell_list = token_df[token_df['Type'] == 'sell'].to_dict('records')
+            tipo = token_df['Type'].astype(str).str.lower()
 
             if method == 'PMC':
-                # Media ponderata statica: prezzo medio di carico su tutti gli
-                # acquisti valorizzati fino alla data della vendita (nessun
-                # "consumo" dei lotti), applicato a ogni cessione. E' il criterio
-                # usato in pratica da diversi CAF.
-                for sell in sell_list:
-                    sell_date = sell['Date (UTC+1:00)']
-                    precedenti = [b for b in buy_list if b['Date (UTC+1:00)'] <= sell_date]
-                    qta_tot = sum(b['Amount'] for b in precedenti)
-                    if qta_tot <= 0:
-                        continue
-                    costo_tot = sum(b['Amount'] * b['Price'] + b.get('Fee', 0) for b in precedenti)
-                    pmc = costo_tot / qta_tot
-                    taxable_events.append(TaxableEvent(
-                        date=sell_date,
-                        token=token,
-                        amount=sell['Amount'],
-                        buy_price=pmc,
-                        sell_price=sell['Price'],
-                        gain=(sell['Price'] - pmc) * sell['Amount'],
-                        fee=sell.get('Fee', 0),
-                        holding_days=0,
-                    ))
+                # Media ponderata: accumula gli acquisti valorizzati e scarica
+                # proporzionalmente alle vendite. Finche' la posizione resta aperta
+                # il PMC e' identico alla media statica; se la posizione si azzera
+                # completamente, un successivo riacquisto riparte dal nuovo costo.
+                qty_pool = 0.0
+                cost_pool = 0.0
+                for _, row in token_df.iterrows():
+                    tx_type = str(row['Type']).lower()
+                    amt = float(row['Amount'])
+                    if tx_type == 'buy':
+                        qty_pool += amt
+                        cost_pool += amt * float(row['Price']) + float(row.get('Fee', 0) or 0)
+                    elif tx_type == 'sell':
+                        if qty_pool <= 1e-12:
+                            if unmatched_out is not None and (
+                                year_filter is None or row['Date (UTC+1:00)'].year == year_filter
+                            ):
+                                unmatched_out[token] = unmatched_out.get(token, 0.0) + amt
+                            continue
+                        pmc = cost_pool / qty_pool
+                        match_amt = min(amt, qty_pool)
+                        if amt - match_amt > 1e-9 and unmatched_out is not None and (
+                            year_filter is None or row['Date (UTC+1:00)'].year == year_filter
+                        ):
+                            unmatched_out[token] = unmatched_out.get(token, 0.0) + (amt - match_amt)
+                        taxable_events.append(TaxableEvent(
+                            date=row['Date (UTC+1:00)'],
+                            token=token,
+                            amount=match_amt,
+                            buy_price=pmc,
+                            sell_price=float(row['Price']),
+                            gain=(float(row['Price']) - pmc) * match_amt,
+                            fee=float(row.get('Fee', 0) or 0) * (match_amt / amt if amt > 0 else 1.0),
+                            holding_days=0,
+                        ))
+                        cost_pool -= pmc * match_amt
+                        qty_pool -= match_amt
+                        if qty_pool <= 1e-12:
+                            qty_pool = 0.0
+                            cost_pool = 0.0
                 continue
+
+            buy_list = token_df[tipo == 'buy'].to_dict('records')
+            sell_list = token_df[tipo == 'sell'].to_dict('records')
 
             for sell in sell_list:
                 sell_date = sell['Date (UTC+1:00)']
-                sell_amount = sell['Amount']
-                sell_price = sell['Price']
+                sell_amount = float(sell['Amount'])
+                sell_price = float(sell['Price'])
                 remaining_amount = sell_amount
 
                 # Lotti disponibili: acquistati non dopo la vendita e non esauriti.
@@ -398,7 +420,7 @@ class TaxCalculator:
 
                     match_amount = min(remaining_amount, buy['Amount'])
                     buy_date = buy['Date (UTC+1:00)']
-                    buy_price = buy['Price']
+                    buy_price = float(buy['Price'])
                     gain = (sell_price - buy_price) * match_amount
                     holding_days = (
                         (sell_date - buy_date).days
@@ -413,12 +435,17 @@ class TaxCalculator:
                         buy_price=buy_price,
                         sell_price=sell_price,
                         gain=gain,
-                        fee=sell.get('Fee', 0) * (match_amount / sell_amount) if sell_amount > 0 else 0,
+                        fee=float(sell.get('Fee', 0) or 0) * (match_amount / sell_amount) if sell_amount > 0 else 0,
                         holding_days=holding_days,
                     ))
 
                     buy['Amount'] -= match_amount
                     remaining_amount -= match_amount
+
+                if remaining_amount > 1e-9 and unmatched_out is not None and (
+                    year_filter is None or (isinstance(sell_date, datetime) and sell_date.year == year_filter)
+                ):
+                    unmatched_out[token] = unmatched_out.get(token, 0.0) + remaining_amount
 
         return taxable_events
 
@@ -598,31 +625,34 @@ class TaxCalculator:
         Returns:
             float: Total portfolio value in EUR at the end of the year.
         """
-        # Filter transactions up to the end of the year
         df = df.copy()
         df['Date (UTC+1:00)'] = pd.to_datetime(df['Date (UTC+1:00)'], errors='coerce')
         df = df[df['Date (UTC+1:00)'].dt.year <= year]
         
-        # Calculate holdings for each token
         portfolio_value = 0.0
         
         for token in df['Token'].unique():
-            token_df = df[df['Token'] == token]
-            buys = token_df[token_df['Type'] == 'buy']
-            sells = token_df[token_df['Type'] == 'sell']
+            token_df = df[df['Token'] == token].sort_values('Date (UTC+1:00)', kind='stable')
+            tipo = token_df['Type'].astype(str).str.lower()
+            buys = token_df[tipo == 'buy']
+            sells = token_df[tipo == 'sell']
             
-            # Calculate net amount
-            total_bought = buys['Amount'].sum()
-            total_sold = sells['Amount'].sum()
-            net_amount = total_bought - total_sold
+            net_amount = buys['Amount'].sum() - sells['Amount'].sum()
             
             if net_amount > 0:
-                # Use the last price of the year as the current price
-                prices_anno = token_df[token_df['Date (UTC+1:00)'].dt.year == year]['Price']
-                last_price = prices_anno.iloc[-1] if not prices_anno.empty else token_df['Price'].iloc[-1]
+                priced_anno = token_df[
+                    (token_df['Date (UTC+1:00)'].dt.year == year) & (token_df['Price'] > 0)
+                ]['Price']
+                priced_all = token_df[token_df['Price'] > 0]['Price']
+                if not priced_anno.empty:
+                    last_price = float(priced_anno.iloc[-1])
+                elif not priced_all.empty:
+                    last_price = float(priced_all.iloc[-1])
+                else:
+                    last_price = 0.0
                 portfolio_value += net_amount * last_price
         
-        return portfolio_value
+        return float(portfolio_value)
     
     def get_tax_summary(
         self,

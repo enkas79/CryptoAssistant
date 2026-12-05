@@ -43,21 +43,18 @@ pip install -r requirements.txt
 
 ### 1. API Key CoinMarketCap
 1. Registrati su [CoinMarketCap Developer Portal](https://coinmarketcap.com/api/) e ottieni una API Key.
-2. Crea il file `config/config.json` con il seguente contenuto:
-   ```json
-   {
-       "api_key": "TUA_API_KEY_COINMARKETCAP"
-   }
-   ```
+2. Al primo avvio l'applicazione chiede la API Key tramite finestra di dialogo e la salva automaticamente nella cartella dati utente (`%APPDATA%\CryptoAssistant\config.json` su Windows, `~/.local/share/CryptoAssistant/config.json` su Linux).
 
 ### 2. (Opzionale) Configurazione avanzata
-Puoi personalizzare altre impostazioni in `config/config.json`:
+Puoi personalizzare le impostazioni in `config.json` nella cartella dati utente:
 ```json
 {
     "api_key": "TUA_API_KEY",
+    "coingecko_api_key": null,
     "default_currency": "EUR",
-    "data_file": "data/transactions.csv",
-    "backup_dir": "data/backups"
+    "dust_threshold": 1.0,
+    "dust_filter_enabled": true,
+    "cost_basis_method": "LIFO"
 }
 ```
 
@@ -71,18 +68,16 @@ python src/main.py
 ```
 
 ### 2. Importa le tue transazioni
-- Clicca su **"Importa CSV"** e seleziona i tuoi file CSV (es. da Binance, CoinMarketCap, ecc.).
-- L'applicazione riconosce automaticamente le colonne (Data, Token, Tipo, Quantità, Prezzo, Fee, Note).
+- Clicca su **"Importa CSV"** e seleziona i tuoi file CSV (es. da Crypto.com, Nexo, YouHodler o formato generico).
+- L'applicazione riconosce automaticamente le colonne (Data, Token, Tipo, Quantità, Prezzo, Fee, Note) e salva il database in `transactions.csv` nella cartella dati utente.
 
 ### 3. Visualizza il portafoglio
-- Seleziona un **token** dal menu a tendina per vedere le transazioni.
-- Passa alla vista **"Generale"** per vedere l'allocazione del portafoglio (pie chart).
+- Seleziona un **token** dal menu a tendina per vedere le transazioni, il PMC e il P/L stile CoinMarketCap.
+- Passa alla vista **"Generale"** per vedere l'allocazione del portafoglio (grafico a torta) o l'andamento del capitale investito.
 
-### 4. Genera un report fiscale
-- Clicca su **"Report Fiscale PDF"** per generare un file PDF con tutte le transazioni.
-- Il report include:
-  - Estratto conto per ogni token.
-  - Riepilogo finale (quantità, investito, valore attuale, performance).
+### 4. Genera un report fiscale e la dichiarazione
+- Clicca su **"Report Fiscale PDF"** (o **"Report Fiscale Anno"** nella sezione fiscale) per generare il PDF con Quadro RT (LIFO o PMC), Quadro RW e riepilogo per asset.
+- Usa **"Valorizza Quadro RW"** per recuperare le quotazioni 1/1 e 31/12 (CoinMarketCap con fallback CoinGecko) e **"Genera Dichiarazione (.docx)"** per compilare il documento nel formato CAF.
 
 ---
 
@@ -91,33 +86,36 @@ python src/main.py
 CryptoAssistant/
 ├── README.md                  # Documentazione
 ├── requirements.txt           # Dipendenze Python
-├── config/                    # File di configurazione
-│   └── config.json            # API Key e impostazioni
-├── docs/                      # Documentazione aggiuntiva
-│   └── tax_laws/              # Regole fiscali (PDF)
-│       └── EBOOK-BITCOIN-E-CRIPTO_2026.pdf
+├── version.txt                # Versione corrente (trigger CI release)
+├── docs/                      # Documentazione aggiuntiva e normativa fiscale
 ├── src/                       # Codice sorgente
 │   ├── main.py                # Punto di ingresso
 │   ├── gui/                   # Interfaccia grafica (PyQt6)
-│   │   └── main_window.py     # Finestra principale
-│   ├── api/                   # Chiamate alle API
-│   │   ├── coinmarketcap.py    # API CoinMarketCap
-│   │   └── frankfurter.py      # API Frankfurter (tassi di cambio)
+│   │   ├── main_window.py     # Finestra principale
+│   │   ├── quadro_rw_dialog.py
+│   │   └── dichiarazione_dialog.py
+│   ├── api/                   # Client API
+│   │   ├── coinmarketcap.py   # API CoinMarketCap + Worker live
+│   │   ├── coingecko.py       # API CoinGecko (storico gratuito)
+│   │   ├── historical_prices.py
+│   │   └── frankfurter.py     # API Frankfurter (tassi di cambio USD/EUR)
 │   ├── data/                  # Gestione dati
-│   │   ├── models.py           # Modelli dati (Transaction, Portfolio)
-│   │   ├── database.py         # Gestione database (CSV/SQLite)
-│   │   └── importer.py         # Importazione CSV
-│   ├── utils/                 # Funzioni di utilità
-│   │   ├── calculations.py     # Calcoli (PMC, performance)
-│   │   ├── currency.py         # Conversione valute
-│   │   └── pdf.py              # Generazione PDF
-│   └── tests/                 # Test automatici
-│       ├── test_data.py        # Test importazione dati
-│       └── test_api.py         # Test API
-├── data/                      # Dati dell'utente
-│   ├── transactions.csv       # Transazioni (default)
-│   └── backups/               # Backup automatici
-└── .gitignore                 # File ignorati da Git
+│   │   ├── models.py          # Modelli e colori token
+│   │   ├── database.py        # Database transazioni (CSV)
+│   │   ├── importer.py        # Importazione CSV multi-exchange
+│   │   └── tax_rules.py       # Regole fiscali per paese
+│   └── utils/                 # Funzioni di utilità e motori di calcolo
+│       ├── calculations.py    # Calcoli PMC, performance e P/L stile CMC
+│       ├── tax_calculator.py  # Motore fiscale (LIFO / PMC, Quadro RT/RW)
+│       ├── dichiarazione.py   # Generazione Dichiarazione sostitutiva (.docx)
+│       ├── pdf_generator.py   # Generazione report PDF
+│       ├── reprice.py         # Rivalutazione prezzi storici transazioni
+│       ├── currency.py        # Conversione valute EUR/USD
+│       ├── config.py          # Configurazione in cartella utente
+│       ├── dates.py           # Parsing date sicuro
+│       ├── paths.py           # Gestione percorsi di salvataggio
+│       └── updater.py         # Verifica e download aggiornamenti GitHub
+└── tests/                     # Suite di test automatici (pytest)
 ```
 
 ---
@@ -126,16 +124,16 @@ CryptoAssistant/
 
 | Funzionalità | Descrizione |
 |--------------|-------------|
-| **Importazione CSV** | Supporta formati CSV da exchange (Binance, CoinMarketCap, ecc.). |
-| **Tracciamento Transazioni** | Gestisce buy/sell con quantità, prezzo, fee, e note. |
-| **Prezzi Live** | Scarica i prezzi live da CoinMarketCap. |
-| **Tassi di Cambio** | Scarica i tassi USD/EUR storici e live da Frankfurter. |
-| **Calcolo PMC** | Calcola il Prezzo Medio di Carico per ogni token. |
-| **Performance** | Calcola la performance (investito vs valore attuale). |
+| **Importazione CSV** | Supporta formati CSV da exchange (Crypto.com, Nexo, YouHodler, formato generico) con rilevamento separatore/encoding. |
+| **Tracciamento Transazioni** | Gestisce buy/sell con quantità, prezzo, fee, valuta originaria e note. |
+| **Prezzi Live e Storici** | Scarica i prezzi live da CoinMarketCap e gli storici da CMC con fallback CoinGecko e cache locale. |
+| **Tassi di Cambio** | Scarica i tassi USD/EUR storici e live da Frankfurter (con lookback sui giorni festivi/weekend). |
+| **Calcolo PMC e P/L CMC** | Calcola il Prezzo Medio di Carico e il P/L stile CoinMarketCap (realizzato + non realizzato). |
+| **Motore Fiscale (RT/RW)** | Calcolo plusvalenze LIFO/PMC, giacenze 1/1–31/12, imposta 0,2% e report PDF. |
+| **Dichiarazione (.docx)** | Esporta la dichiarazione sostitutiva dell'atto di notorietà per il CAF. |
 | **Target PMC** | Calcola la quantità da acquistare per raggiungere un target PMC. |
-| **Report Fiscale** | Genera un PDF con tutte le transazioni (allineato alla normativa italiana). |
-| **Multi-Valuta** | Supporto per EUR e USD con conversione automatica. |
-| **Grafici** | Visualizzazione pie chart dell'allocazione del portafoglio. |
+| **Multi-Valuta** | Supporto per EUR e USD con conversione automatica e storico tassi. |
+| **Grafici** | Visualizzazione a torta dell'allocazione e andamento del capitale investito. |
 
 ---
 

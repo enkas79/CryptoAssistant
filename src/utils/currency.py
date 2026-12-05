@@ -3,8 +3,33 @@ Currency Module for CryptoAssistant
 Handles currency conversion and exchange rate management.
 """
 
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Dict, Optional
+
+
+def lookup_rate_for_date(
+    historical_rates: Dict[str, float],
+    date_obj,
+    fallback: float,
+    max_lookback_days: int = 7,
+) -> float:
+    """Restituisce il tasso USD->EUR per una data.
+
+    Frankfurter/BCE pubblica i cambi solo nei giorni lavorativi: per weekend e
+    festivita' arretra fino a `max_lookback_days` cercando l'ultimo cambio noto
+    prima di usare `fallback`.
+    """
+    if not historical_rates or date_obj is None:
+        return fallback
+    try:
+        base_dt = date_obj.to_pydatetime() if hasattr(date_obj, "to_pydatetime") else date_obj
+        for offset in range(max_lookback_days + 1):
+            date_str = (base_dt - timedelta(days=offset)).strftime("%Y-%m-%d")
+            if date_str in historical_rates:
+                return historical_rates[date_str]
+    except Exception:
+        pass
+    return fallback
 
 
 class CurrencyConverter:
@@ -30,7 +55,7 @@ class CurrencyConverter:
         Args:
             rates (Dict[str, float]): Dictionary of {date_str: rate}.
         """
-        self.historical_rates = rates
+        self.historical_rates = rates or {}
     
     def set_live_rate(self, rate: float) -> None:
         """
@@ -39,29 +64,15 @@ class CurrencyConverter:
         Args:
             rate (float): Live exchange rate (USD to EUR).
         """
-        self.live_rate = rate
+        if rate and rate > 0:
+            self.live_rate = rate
     
     def get_rate_for_date(self, date_obj: datetime) -> float:
         """
-        Get the exchange rate for a specific date.
-        
-        Args:
-            date_obj (datetime): Date for which to get the rate.
-        
-        Returns:
-            float: Exchange rate for the date, or live rate if not found.
+        Restituisce il tasso storico USD->EUR per la data indicata
+        (con fallback all'ultimo giorno lavorativo precedente, poi live_rate).
         """
-        if self.default_currency == "USD":
-            return 1.0  # No conversion needed
-        
-        try:
-            date_str = date_obj.strftime("%Y-%m-%d")
-            if date_str in self.historical_rates:
-                return self.historical_rates[date_str]
-        except Exception:
-            pass
-        
-        return self.live_rate
+        return lookup_rate_for_date(self.historical_rates, date_obj, self.live_rate)
     
     def convert(
         self,
@@ -72,27 +83,14 @@ class CurrencyConverter:
     ) -> float:
         """
         Convert an amount from one currency to another.
-        
-        Args:
-            amount (float): Amount to convert.
-            from_currency (str): Source currency (EUR or USD).
-            to_currency (str): Target currency (EUR or USD).
-            date (Optional[datetime]): Date for historical rate (optional).
-        
-        Returns:
-            float: Converted amount.
         """
         if from_currency == to_currency:
             return amount
-        
+
+        rate = self.get_rate_for_date(date) if date is not None else self.live_rate
         if from_currency == "USD" and to_currency == "EUR":
-            if date:
-                return amount * self.get_rate_for_date(date)
-            return amount * self.live_rate
-        
+            return amount * rate
         if from_currency == "EUR" and to_currency == "USD":
-            if date:
-                return amount / self.get_rate_for_date(date)
-            return amount / self.live_rate
-        
+            return amount / rate if rate > 0 else amount
+
         return amount  # Fallback

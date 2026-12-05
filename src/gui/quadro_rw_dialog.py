@@ -37,6 +37,9 @@ class _FetchThread(QThread):
         self.finished.emit(start or {}, end or {})
 
 
+_DETACHED_WORKERS: List[QThread] = []
+
+
 class QuadroRWDialog(QDialog):
     """Tabella editabile Token / Qtà e Prezzo 1-1 / Qtà e Prezzo 31-12."""
 
@@ -104,6 +107,24 @@ class QuadroRWDialog(QDialog):
         if self._provider is not None and not prefill:
             self._scarica_prezzi()
 
+    def _stacca_worker(self) -> None:
+        """Evita che il QThread venga distrutto mentre termina una richiesta HTTP."""
+        w = self._worker
+        if w is not None and w.isRunning():
+            try:
+                w.finished.disconnect(self._prezzi_pronti)
+            except TypeError:
+                pass
+            _DETACHED_WORKERS.append(w)
+            w.finished.connect(lambda _s=None, _e=None, worker=w: (
+                _DETACHED_WORKERS.remove(worker) if worker in _DETACHED_WORKERS else None
+            ))
+            self._worker = None
+
+    def done(self, r: int) -> None:
+        self._stacca_worker()
+        super().done(r)
+
     def _set_checkbox_includi(self, riga: int, token: str, includi: bool) -> None:
         checkbox = QCheckBox()
         checkbox.setChecked(includi)
@@ -132,6 +153,8 @@ class QuadroRWDialog(QDialog):
 
     def _scarica_prezzi(self) -> None:
         if self._provider is None:
+            return
+        if self._worker is not None and self._worker.isRunning():
             return
         self.btn_scarica.setEnabled(False)
         self.btn_scarica.setText("Scarico in corso...")

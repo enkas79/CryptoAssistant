@@ -5,7 +5,7 @@ Contains the main GUI class (TradingTerminalWindow).
 
 import os
 import sys
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from typing import Dict, Optional
 
@@ -48,12 +48,13 @@ from data.tax_rules import TaxRulesManager
 from api.coinmarketcap import CoinMarketCapAPI, LivePricesWorker
 from api.coingecko import CoinGeckoAPI
 from api.historical_prices import ChainedHistoricalPrices
-from api.frankfurter import HistoricalRatesWorker, get_live_exchange_rate
+from api.frankfurter import HistoricalRatesWorker, LiveRateWorker
 from utils.config import save_config, get_user_data_dir
 from utils.paths import default_save_path, remember_save_dir, ensure_ext
 from utils.currency import CurrencyConverter
 from utils.dates import parse_dates_safe
 from utils.calculations import (
+    _tx_rate,
     calculate_portfolio_allocation,
     calculate_token_stats,
     calculate_target_quantity,
@@ -124,6 +125,8 @@ class TradingTerminalWindow(QMainWindow):
 
         # Controllo aggiornamenti automatico in background, senza bloccare la GUI
         self._controlla_aggiornamenti(automatico=True)
+        if self.valuta == "EUR":
+            self._aggiorna_tasso_live_async()
         
         # Load data and update UI
         self.df_master = self.database.get_dataframe()
@@ -580,6 +583,8 @@ class TradingTerminalWindow(QMainWindow):
 
     def _controlla_aggiornamenti(self, automatico: bool):
         """Avvia in background la verifica di nuove versioni su GitHub Releases."""
+        if hasattr(self, "_update_check_worker") and self._update_check_worker.isRunning():
+            return
         self._update_automatico = automatico
         versione_corrente = _leggi_versione()
 
@@ -921,6 +926,8 @@ class TradingTerminalWindow(QMainWindow):
 
         def on_done(df_out, report):
             prog.close()
+            if report.get("annullato"):
+                return
             self.database.df = df_out
             self.database.save()
             self.df_master = self.database.get_dataframe()
@@ -979,7 +986,8 @@ class TradingTerminalWindow(QMainWindow):
             generator = FiscalReportGenerator(
                 live_prices=self.prezzi_live,
                 exchange_rate=self.tasso_cambio_live,
-                currency=self.valuta
+                currency=self.valuta,
+                rate_for_date=self.get_historical_rate,
             )
             success = generator.generate_tax_report(tax_summary, path)
 
@@ -1001,11 +1009,12 @@ class TradingTerminalWindow(QMainWindow):
 
         dfs = CSVImporter.import_from_csv(paths)
         if dfs:
-            new_data = pd.concat(dfs)
+            new_data = pd.concat(dfs, ignore_index=True)
             rows_added = self.database.add_transactions(new_data)
             self.df_master = self.database.get_dataframe()
 
             if rows_added > 0:
+                self.database.save()
                 self.aggiorna_menu_token()
                 self.avvia_download_storico()
                 QMessageBox.information(self, "Import", f"\u2705 Importazione completata! (+{rows_added})")
@@ -1076,20 +1085,33 @@ class TradingTerminalWindow(QMainWindow):
         self.prices_worker.finished.connect(self._su_prezzi_live_ricevuti)
         self.prices_worker.start()
 
+    def _aggiorna_tasso_live_async(self):
+        """Scarica il tasso USD->EUR live in background senza bloccare la GUI."""
+        if hasattr(self, '_live_rate_worker') and self._live_rate_worker.isRunning():
+            return
+        self._live_rate_worker = LiveRateWorker(base="USD", target="EUR")
+        self._live_rate_worker.finished.connect(self._su_tasso_live_ricevuto)
+        self._live_rate_worker.start()
+
+    def _su_tasso_live_ricevuto(self, rate: float):
+        """Aggiorna il tasso live nella vista quando ricevuto dal worker."""
+        if rate and rate > 0:
+            self.currency_converter.set_live_rate(rate)
+            self.tasso_cambio_live = rate
+            if self.valuta == "EUR":
+                self.aggiorna_vista()
+
     def _su_prezzi_live_ricevuti(self, prices):
         """Handle live prices received from the background worker."""
         self.prezzi_live = prices
-
-        # Update live exchange rate
-        if self.valuta == "EUR":
-            self.tasso_cambio_live = self.currency_converter.live_rate
-            self.currency_converter.set_live_rate(self.tasso_cambio_live)
-
+        self.tasso_cambio_live = self.currency_converter.live_rate
         self.aggiorna_vista()
 
     def avvia_download_storico(self):
         """Start downloading historical exchange rates."""
         if self.df_master is None or self.df_master.empty:
+            return
+        if hasattr(self, 'worker') and self.worker.isRunning():
             return
         
         df_dates = self.df_master['Date (UTC+1:00)'].dropna()
@@ -1137,17 +1159,21 @@ class TradingTerminalWindow(QMainWindow):
             d_fine = self.date_fine.date().toPyDate()
             mask = (df_con_data['Date (UTC+1:00)'].dt.date >= d_inizio) & (df_con_data['Date (UTC+1:00)'].dt.date <= d_fine)
             df_filtrato = df_con_data.loc[mask]
+            # Per giacenze, PMC e costo base usiamo lo storico cumulativo fino
+            # a d_fine, altrimenti gli acquisti degli anni precedenti verrebbero ignorati.
+            df_fino_a_fine = df_con_data.loc[df_con_data['Date (UTC+1:00)'].dt.date <= d_fine]
         else:
             # Senza filtro data attivo, le transazioni con data mancante
             # restano incluse: scartarle sbilancia quantita'/PMC (le vendite
             # senza data sparirebbero, gonfiando il posseduto apparente).
             df_filtrato = df_lavoro
+            df_fino_a_fine = df_lavoro
 
         # --- MODALITÀ GENERALE (GRAFICO) ---
         if selection == "Generale":
             self.stack_visualizzazione.setCurrentWidget(self.chart_view)
             self.group_strat.setVisible(False)
-            self.label_qta_visibile.setText(f"Asset in portafoglio: {len(df_filtrato['Token'].unique())}")
+            self.label_qta_visibile.setText(f"Asset in portafoglio: {len(df_fino_a_fine['Token'].unique())}")
             self.label_pmc.setText("Visione d'insieme")
             self.label_live_price.setText("Globale")
 
@@ -1161,7 +1187,7 @@ class TradingTerminalWindow(QMainWindow):
                 )
 
             values, labels, colors, invested, quantities = calculate_portfolio_allocation(
-                df_filtrato, self.prezzi_live, self.tasso_cambio_live, self.valuta,
+                df_fino_a_fine, self.prezzi_live, self.tasso_cambio_live, self.valuta,
                 dust_threshold=dust_threshold, rate_for_date=self.get_historical_rate
             )
 
@@ -1253,7 +1279,7 @@ class TradingTerminalWindow(QMainWindow):
 
             self.canvas.draw()
             cmc_tot = calculate_portfolio_cmc_style(
-                df_filtrato, self.prezzi_live, self.tasso_cambio_live, self.valuta,
+                df_fino_a_fine, self.prezzi_live, self.tasso_cambio_live, self.valuta,
                 rate_for_date=self.get_historical_rate,
             )
             self.aggiorna_performance_globale(tot_investito, tot_valore, simb, cmc=cmc_tot)
@@ -1270,19 +1296,14 @@ class TradingTerminalWindow(QMainWindow):
             for _, row in df_t.iterrows():
                 r = self.tabella.rowCount()
                 self.tabella.insertRow(r)
-                
-                orig_curr = str(row.get('Original Currency', 'EUR'))
-                factor = 1.0
-                
-                if self.valuta == "EUR" and orig_curr == "USD":
-                    factor = self.get_historical_rate(row['Date (UTC+1:00)'])
-                
+
+                factor = _tx_rate(row, self.valuta, self.tasso_cambio_live, self.get_historical_rate)
                 prezzo_storico = row['Price'] * factor
                 val_tot_storico = row['Amount'] * prezzo_storico
 
                 try:
                     data_fmt = row['Date (UTC+1:00)'].strftime("%d/%m/%Y")
-                except:
+                except Exception:
                     data_fmt = str(row['Date (UTC+1:00)'])
                 
                 item_data = QTableWidgetItem(data_fmt)
@@ -1314,7 +1335,7 @@ class TradingTerminalWindow(QMainWindow):
 
             # Calculate token stats
             stats = calculate_token_stats(
-                df_filtrato, selection, self.prezzi_live.get(selection, 0),
+                df_fino_a_fine, selection, self.prezzi_live.get(selection, 0),
                 self.tasso_cambio_live, self.valuta, rate_for_date=self.get_historical_rate
             )
             
@@ -1333,8 +1354,9 @@ class TradingTerminalWindow(QMainWindow):
             valore_oggi = qta_tot * prezzo_mkt
             self.label_total_netto.setText(f"{valore_oggi:,.2f} {simb}")
 
+            df_t_cum = df_fino_a_fine[df_fino_a_fine['Token'] == selection]
             cmc_tok = calculate_cmc_style_stats(
-                df_t, self.prezzi_live.get(selection, 0), self.tasso_cambio_live,
+                df_t_cum, self.prezzi_live.get(selection, 0), self.tasso_cambio_live,
                 self.valuta, rate_for_date=self.get_historical_rate,
             )
             self.aggiorna_performance_globale(investito_singolo, valore_oggi, simb, cmc=cmc_tok)
@@ -1526,15 +1548,15 @@ class TradingTerminalWindow(QMainWindow):
         self._ricorda_cartella(path)
 
         df_token = self.df_master[self.df_master['Token'] == token].copy()
-        if anno:
-            df_token['Date (UTC+1:00)'] = parse_dates_safe(df_token['Date (UTC+1:00)'])
-            df_token = df_token[df_token['Date (UTC+1:00)'].dt.year == anno]
         generator = FiscalReportGenerator(
             live_prices=self.prezzi_live,
             exchange_rate=self.tasso_cambio_live,
-            currency=self.valuta
+            currency=self.valuta,
+            rate_for_date=self.get_historical_rate,
         )
-        successo = generator.generate_report(df_token, path)
+        start_d = date(anno, 1, 1) if anno else None
+        end_d = date(anno, 12, 31) if anno else None
+        successo = generator.generate_report(df_token, path, start_d, end_d)
 
         if successo:
             QMessageBox.information(self, "Riepilogo", "PDF generato con successo!")
@@ -1656,17 +1678,18 @@ class TradingTerminalWindow(QMainWindow):
     def toggle_valuta(self):
         """Toggle between EUR and USD."""
         self.valuta = "EUR" if self.valuta == "USD" else "USD"
-        self.btn_valuta.setText(f"\ud83d\udcb1 Valuta: {self.valuta}")
-        
-        # Update exchange rate
+        self.btn_valuta.setText(f"\ud83d\udcb1 {self.valuta}")
+        self.currency_converter.default_currency = self.valuta
+        self.config["default_currency"] = self.valuta
+        save_config(self.config)
+
+        # Manteniamo sempre tasso_cambio_live = USD->EUR in currency_converter per
+        # consentire conversioni EUR->USD coerenti nelle righe storiche.
+        self.tasso_cambio_live = self.currency_converter.live_rate
         if self.valuta == "EUR":
-            self.tasso_cambio_live = get_live_exchange_rate(base="USD", target="EUR")
-            self.currency_converter.set_live_rate(self.tasso_cambio_live)
-        else:
-            self.tasso_cambio_live = 1.0
-            self.currency_converter.set_live_rate(1.0)
-        
-        self.get_all_live_prices()
+            self._aggiorna_tasso_live_async()
+
+        self.aggiorna_vista()
 
     def genera_pdf_fiscale(self):
         """Generate fiscal PDF report."""
@@ -1696,7 +1719,8 @@ class TradingTerminalWindow(QMainWindow):
         generator = FiscalReportGenerator(
             live_prices=self.prezzi_live,
             exchange_rate=self.tasso_cambio_live,
-            currency=self.valuta
+            currency=self.valuta,
+            rate_for_date=self.get_historical_rate,
         )
         
         success = generator.generate_report(

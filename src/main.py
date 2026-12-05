@@ -7,15 +7,14 @@ import sys
 import warnings
 from pathlib import Path
 
-# Suppress warnings
-warnings.filterwarnings("ignore")
+# Suppress noisy third-party deprecation warnings without hiding real bugs
+warnings.filterwarnings("ignore", category=DeprecationWarning)
 
 # PyQt6 imports
 from PyQt6.QtWidgets import QApplication, QMessageBox, QInputDialog
 from PyQt6.QtCore import Qt
 
 # Local imports (now absolute)
-from api.frankfurter import HistoricalRatesWorker, get_live_exchange_rate
 from api.coinmarketcap import CoinMarketCapAPI
 from data.database import TransactionDatabase
 from data.importer import CSVImporter
@@ -88,15 +87,10 @@ def main():
     # Initialize API clients
     cmc_api = CoinMarketCapAPI(api_key)
     
-    # Initialize currency converter
+    # Initialize currency converter (il tasso live verra' scaricato in background)
     currency = config.get("default_currency", "EUR")
     from utils.currency import CurrencyConverter
     currency_converter = CurrencyConverter(default_currency=currency)
-    
-    # Set live exchange rate
-    if currency == "EUR":
-        live_rate = get_live_exchange_rate(base="USD", target="EUR")
-        currency_converter.set_live_rate(live_rate)
     
     # Create and run the application
     window = TradingTerminalWindow(

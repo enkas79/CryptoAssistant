@@ -49,6 +49,7 @@ def rivaluta_transazioni(
     mode: str = "missing",
     progress_cb: Callable[[int, int], None] = None,
     series_fn: Callable[[str, object, object], Dict[str, float]] = None,
+    cancel_cb: Callable[[], bool] = None,
 ) -> Tuple[pd.DataFrame, Dict]:
     """
     Args:
@@ -59,12 +60,11 @@ def rivaluta_transazioni(
             acquisti e le vendite gia' valorizzate).
         progress_cb: callback opzionale (fatte, totale).
         series_fn: funzione (symbol, data_inizio, data_fine) -> {"YYYY-MM-DD": prezzo}.
-            Se fornita, si scarica UNA serie per token (molto piu' veloce e
-            rispettoso dei rate limit) invece di una chiamata per giorno.
+        cancel_cb: callback opzionale -> True se l'operazione e' stata annullata.
 
     Returns:
         (df aggiornato, report) con report = {"aggiornate": int,
-        "non_trovate": list[(token, "YYYY-MM-DD")]}.
+        "non_trovate": list[(token, "YYYY-MM-DD")], "annullato": bool}.
     """
     out = df.copy()
     target = _righe_target(out, mode)
@@ -86,12 +86,16 @@ def rivaluta_transazioni(
     serie_per_token: Dict[str, Dict[str, float]] = {}
     if series_fn is not None:
         for tok, (dmin, dmax) in per_token_range.items():
+            if cancel_cb and cancel_cb():
+                return df.copy(), {"aggiornate": 0, "non_trovate": [], "annullato": True}
             try:
                 serie_per_token[tok] = series_fn(tok, dmin.date(), dmax.date()) or {}
             except Exception:
                 serie_per_token[tok] = {}
 
     for i, (tok, giorno) in enumerate(coppie):
+        if cancel_cb and cancel_cb():
+            return df.copy(), {"aggiornate": 0, "non_trovate": [], "annullato": True}
         giorno_str = giorno.strftime("%Y-%m-%d")
         p = _lookup_serie(serie_per_token.get(tok, {}), giorno_str)
         if p is None:
@@ -111,7 +115,7 @@ def rivaluta_transazioni(
             out.at[idx, 'Price'] = prezzi[(tok, giorno_str)]
             aggiornate += 1
 
-    return out, {"aggiornate": aggiornate, "non_trovate": non_trovate}
+    return out, {"aggiornate": aggiornate, "non_trovate": non_trovate, "annullato": False}
 
 
 class RepriceWorker(QThread):
@@ -134,5 +138,6 @@ class RepriceWorker(QThread):
             mode=self._mode,
             progress_cb=lambda a, b: self.progresso.emit(a, b),
             series_fn=getattr(prov, "get_price_series", None),
+            cancel_cb=self.isInterruptionRequested,
         )
         self.finito.emit(out, report)

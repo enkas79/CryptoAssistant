@@ -13,10 +13,31 @@ def _rate_for_row(row, exchange_rate: float, rate_for_date: Optional[Callable] =
     passato come fallback."""
     if rate_for_date is not None:
         try:
-            return rate_for_date(row['Date (UTC+1:00)'])
+            r = rate_for_date(row['Date (UTC+1:00)'])
+            if r and r > 0:
+                return r
         except Exception:
             pass
     return exchange_rate
+
+
+def _tx_rate(
+    row,
+    currency: str,
+    exchange_rate: float,
+    rate_for_date: Optional[Callable] = None,
+) -> float:
+    """Fattore di conversione dalla valuta originaria della riga a `currency`."""
+    orig_curr = str(row.get('Original Currency', 'EUR')).upper()
+    target_curr = str(currency).upper()
+    if orig_curr == target_curr:
+        return 1.0
+    usd_to_eur = _rate_for_row(row, exchange_rate, rate_for_date)
+    if target_curr == "EUR" and orig_curr == "USD":
+        return usd_to_eur
+    if target_curr == "USD" and orig_curr == "EUR":
+        return (1.0 / usd_to_eur) if usd_to_eur > 0 else 1.0
+    return 1.0
 
 
 def _cost_basis_and_quantity(
@@ -60,12 +81,8 @@ def _cost_basis_and_quantity(
 
         if tx_type == 'buy':
             price = row['Price']
-            orig_curr = str(row.get('Original Currency', 'EUR'))
-            if currency == "EUR" and orig_curr == "USD":
-                rate = _rate_for_row(row, exchange_rate, rate_for_date)
-                cost_row = (amount * price * rate) + (row['Fee'] * rate)
-            else:
-                cost_row = (amount * price) + row['Fee']
+            rate = _tx_rate(row, currency, exchange_rate, rate_for_date)
+            cost_row = (amount * price * rate) + (row['Fee'] * rate)
             quantity += amount
             cost_basis += cost_row
         elif tx_type == 'sell':
@@ -125,10 +142,7 @@ def calculate_cmc_style_stats(
         amount = row['Amount']
         price = row['Price']
         tx_type = str(row['Type']).lower()
-        orig_curr = str(row.get('Original Currency', 'EUR'))
-        rate = _rate_for_row(row, exchange_rate, rate_for_date) if (
-            currency == "EUR" and orig_curr == "USD"
-        ) else 1.0
+        rate = _tx_rate(row, currency, exchange_rate, rate_for_date)
 
         if tx_type == 'buy':
             cost_basis += (amount * price * rate) + (row['Fee'] * rate)
@@ -359,14 +373,8 @@ def calculate_invested_over_time(
 
     def row_flow(row) -> float:
         price = row['Price']
-        orig_curr = str(row.get('Original Currency', 'EUR'))
-
-        if currency == "EUR" and orig_curr == "USD":
-            rate = _rate_for_row(row, exchange_rate, rate_for_date)
-            value = (row['Amount'] * price * rate) + (row['Fee'] * rate)
-        else:
-            value = (row['Amount'] * price) + row['Fee']
-
+        rate = _tx_rate(row, currency, exchange_rate, rate_for_date)
+        value = (row['Amount'] * price * rate) + (row['Fee'] * rate)
         return value if str(row['Type']).lower() == 'buy' else -value
 
     flows = df.apply(row_flow, axis=1)

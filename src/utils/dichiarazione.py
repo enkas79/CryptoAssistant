@@ -90,7 +90,6 @@ def dati_da_summary(
 
     # Acquisti valorizzati dell'anno, aggregati per token (per la frase "Di aver acquistato...").
     acq_anno: Dict[str, dict] = {}
-    qta_acq_tot: Dict[str, float] = {}
     for tx in summary.get("all_transactions", []):
         if str(tx.get("type", "")).lower() != "buy" or not tx.get("price"):
             continue
@@ -99,7 +98,6 @@ def dati_da_summary(
         d["n"] += 1
         d["qta"] += float(tx["amount"])
         d["costo"] += float(tx["total"])
-        qta_acq_tot[tok] = qta_acq_tot.get(tok, 0.0) + float(tx["amount"])
 
     assets: List[AssetRW] = []
     for r in summary.get("quadro_rw", []):
@@ -128,19 +126,26 @@ def dati_da_summary(
             )
 
     plus_per_tok: Dict[str, List[Tuple[str, float]]] = {}
-    pmc_per_tok: Dict[str, float] = {}
+    carico_per_tok: Dict[str, float] = {}
+    qta_venduta_lotti: Dict[str, float] = {}
     for e in summary.get("taxable_transactions", []):
-        plus_per_tok.setdefault(e["token"], []).append((str(e["date"]), float(e["gain"])))
-        pmc_per_tok[e["token"]] = float(e.get("buy_price", 0.0))
+        tok = e["token"]
+        amt = float(e.get("amount", 0.0))
+        buy_p = float(e.get("buy_price", 0.0))
+        plus_per_tok.setdefault(tok, []).append((str(e["date"]), float(e["gain"])))
+        carico_per_tok[tok] = carico_per_tok.get(tok, 0.0) + (amt * buy_p)
+        qta_venduta_lotti[tok] = qta_venduta_lotti.get(tok, 0.0) + amt
 
     vendite: List[VenditaAsset] = []
     for tok, vs in vendite_per_tok.items():
-        pmc = pmc_per_tok.get(tok, 0.0)
+        carico_tot = carico_per_tok.get(tok, 0.0)
+        qta_lotti = qta_venduta_lotti.get(tok, 0.0)
+        pmc = (carico_tot / qta_lotti) if qta_lotti > 0 else 0.0
         vendite.append(VenditaAsset(
             denominazione=denom(tok),
             vendite=vs,
             pmc=pmc,
-            controvalore_carico=pmc * qta_acq_tot.get(tok, 0.0),
+            controvalore_carico=carico_tot,
             plusvalenze=plus_per_tok.get(tok, []),
         ))
     return assets, vendite

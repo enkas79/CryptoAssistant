@@ -7,8 +7,10 @@ precompilata dal calcolo tasse ed editabile (nome wallet, staking, solo
 monitoraggio) con possibilita' di aggiungere righe per wallet non importati.
 """
 
+from dataclasses import replace
 from typing import Dict, List
 
+from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QGuiApplication
 from PyQt6.QtWidgets import (
     QDialog, QVBoxLayout, QFormLayout, QLineEdit, QLabel, QPushButton, QTableWidget,
@@ -156,14 +158,16 @@ class DichiarazioneDialog(QDialog):
             if chk is not None:
                 chk.setChecked(incluso)
 
-    def _scrivi_riga(self, riga: int, a: AssetRW):
+    def _scrivi_riga(self, riga: int, a: AssetRW, orig_token: str = ""):
         def cella(col, testo):
             self.tabella.setItem(riga, col, QTableWidgetItem(str(testo)))
 
         chk_incl = QCheckBox()
         chk_incl.setChecked(True)
         self.tabella.setCellWidget(riga, COL_INCL, chk_incl)
-        cella(COL_DENOM, a.denominazione)
+        denom_item = QTableWidgetItem(str(a.denominazione))
+        denom_item.setData(Qt.ItemDataRole.UserRole, orig_token or a.denominazione)
+        self.tabella.setItem(riga, COL_DENOM, denom_item)
         cella(COL_WALLET, a.wallet)
         cella(COL_VI, f"{a.valore_iniziale:.2f}" if a.valore_iniziale else "")
         cella(COL_VF, f"{a.valore_finale:.2f}" if a.valore_finale else "")
@@ -183,8 +187,9 @@ class DichiarazioneDialog(QDialog):
         except (ValueError, AttributeError):
             return 0.0
 
-    def _leggi_assets(self) -> List[AssetRW]:
+    def _leggi_assets(self) -> tuple:
         out = []
+        denom_per_token: Dict[str, str] = {}
         for r in range(self.tabella.rowCount()):
             denom_item = self.tabella.item(r, COL_DENOM)
             denom = denom_item.text().strip() if denom_item else ""
@@ -193,6 +198,9 @@ class DichiarazioneDialog(QDialog):
             chk_incl = self.tabella.cellWidget(r, COL_INCL)
             if chk_incl is not None and not chk_incl.isChecked():
                 continue
+            orig_tok = (denom_item.data(Qt.ItemDataRole.UserRole) or denom) if denom_item else denom
+            denom_per_token[str(orig_tok)] = denom
+            denom_per_token[denom] = denom
             dacq = (self.tabella.item(r, COL_DACQ).text().strip()
                     if self.tabella.item(r, COL_DACQ) else "")
             acquisto = None
@@ -209,7 +217,7 @@ class DichiarazioneDialog(QDialog):
                 staking=self.tabella.cellWidget(r, COL_STK).isChecked(),
                 solo_monitoraggio=self.tabella.cellWidget(r, COL_MON).isChecked(),
             ))
-        return out
+        return out, denom_per_token
 
     def _genera(self):
         dati = {k: le.text().strip() for k, le in self._campi.items()}
@@ -233,9 +241,12 @@ class DichiarazioneDialog(QDialog):
         remember_save_dir(self._config, path)
         save_config(self._config)
 
-        assets = self._leggi_assets()
-        denominazioni_incluse = {a.denominazione for a in assets}
-        vendite = [v for v in self._vendite if v.denominazione in denominazioni_incluse]
+        assets, denom_per_token = self._leggi_assets()
+        vendite = [
+            replace(v, denominazione=denom_per_token[v.denominazione])
+            for v in self._vendite
+            if v.denominazione in denom_per_token
+        ]
 
         ok = genera_dichiarazione_docx(
             Anagrafica(**dati), assets, vendite, anno, path

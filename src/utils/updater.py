@@ -9,12 +9,29 @@ import tempfile
 import subprocess
 from typing import Optional, Tuple
 
+from urllib.parse import urlparse
+
 import requests
 from PyQt6.QtCore import QThread, pyqtSignal
+from PyQt6.QtWidgets import QApplication
 
 GITHUB_REPO = "enkas79/CryptoAssistant"
 GITHUB_API_LATEST_RELEASE = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 REQUEST_TIMEOUT = 10  # seconds
+_ALLOWED_DOWNLOAD_HOSTS = (
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+)
+
+
+def _is_trusted_download_url(url: str) -> bool:
+    """Verifica che l'URL dell'installer provenga da HTTPS su GitHub."""
+    parsed = urlparse(url or "")
+    if parsed.scheme != "https":
+        return False
+    host = (parsed.hostname or "").lower()
+    return any(host == h or host.endswith("." + h) for h in _ALLOWED_DOWNLOAD_HOSTS)
 
 
 def _versione_a_tupla(versione: str) -> Tuple[int, ...]:
@@ -86,8 +103,11 @@ class UpdateDownloadWorker(QThread):
         self.url = url
 
     def run(self):
+        if not _is_trusted_download_url(self.url):
+            self.errore.emit("URL di download non attendibile.")
+            return
         try:
-            nome_file = os.path.basename(self.url) or "CryptoAssistant-Setup.exe"
+            nome_file = os.path.basename(urlparse(self.url).path) or "CryptoAssistant-Setup.exe"
             percorso_destinazione = os.path.join(tempfile.gettempdir(), nome_file)
 
             with requests.get(self.url, stream=True, timeout=REQUEST_TIMEOUT) as response:
@@ -118,4 +138,8 @@ def avvia_installer_e_esci(percorso_installer: str) -> None:
         os.startfile(percorso_installer)
     else:
         subprocess.Popen([percorso_installer])
-    sys.exit(0)
+    app = QApplication.instance()
+    if app is not None:
+        app.quit()
+    else:
+        sys.exit(0)

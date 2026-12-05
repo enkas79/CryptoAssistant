@@ -5,10 +5,12 @@ Handles generating fiscal reports in PDF format.
 
 import os
 from datetime import datetime
-from typing import Dict, List, Optional
+from typing import Callable, Dict, List, Optional
 import pandas as pd
 from fpdf import FPDF
 from fpdf.enums import XPos, YPos
+
+from utils.calculations import _cost_basis_and_quantity, _tx_rate
 
 # Larghezza dell'area stampabile in un A4 con i margini di default di fpdf2 (10 mm).
 CONTENT_W = 190
@@ -61,7 +63,13 @@ class FiscalReportGenerator:
     Generates fiscal reports in PDF format for cryptocurrency transactions.
     """
 
-    def __init__(self, live_prices: Dict[str, float], exchange_rate: float, currency: str = "EUR"):
+    def __init__(
+        self,
+        live_prices: Dict[str, float],
+        exchange_rate: float,
+        currency: str = "EUR",
+        rate_for_date: Optional[Callable] = None,
+    ):
         """
         Initialize the generator.
         
@@ -69,10 +77,12 @@ class FiscalReportGenerator:
             live_prices (Dict[str, float]): Current prices for each token.
             exchange_rate (float): Exchange rate (USD to EUR if currency is EUR).
             currency (str): Target currency (EUR or USD).
+            rate_for_date (Optional[Callable]): Lookup tasso storico USD->EUR.
         """
         self.live_prices = live_prices
         self.exchange_rate = exchange_rate
         self.currency = currency
+        self.rate_for_date = rate_for_date
         self.valuta_pdf = "EUR" if currency == "EUR" else "USD"
         self.mult = exchange_rate if currency == "EUR" else 1.0
     
@@ -85,133 +95,114 @@ class FiscalReportGenerator:
     ) -> bool:
         """
         Generate a fiscal report PDF.
-        
-        Args:
-            df (pd.DataFrame): DataFrame with transactions.
-            output_path (str): Path to save the PDF.
-            start_date (Optional[datetime]): Start date for filtering.
-            end_date (Optional[datetime]): End date for filtering.
-        
-        Returns:
-            bool: True if successful, False otherwise.
         """
         try:
             pdf = FPDF()
-            
-            # Normalizza le date (possono arrivare come datetime.date o datetime.datetime)
+            pdf.set_auto_page_break(True, margin=15)
+
+            df_work = df.copy()
+            df_work['Date (UTC+1:00)'] = pd.to_datetime(df_work['Date (UTC+1:00)'], errors='coerce')
+            df_work = df_work.sort_values('Date (UTC+1:00)', kind='stable')
+
             start_d = start_date.date() if hasattr(start_date, "hour") else start_date
             end_d = end_date.date() if hasattr(end_date, "hour") else end_date
 
-            # Filter data if dates are provided
             if start_d and end_d:
-                mask_periodo = (df['Date (UTC+1:00)'].dt.date >= start_d) & \
-                               (df['Date (UTC+1:00)'].dt.date <= end_d)
-                df_filtered = df.loc[mask_periodo]
-                mask_precedente = df['Date (UTC+1:00)'].dt.date < start_d
-                df_precedente = df.loc[mask_precedente]
+                valid_dates = df_work['Date (UTC+1:00)'].dt.date
+                mask_periodo = (valid_dates >= start_d) & (valid_dates <= end_d)
+                df_filtered = df_work.loc[mask_periodo]
+                mask_precedente = valid_dates < start_d
+                df_precedente = df_work.loc[mask_precedente]
                 periodo_str = f"{start_d.strftime('%d/%m/%Y')} - {end_d.strftime('%d/%m/%Y')}"
             else:
-                df_filtered = df
-                df_precedente = df.iloc[0:0]
+                df_filtered = df_work
+                df_precedente = df_work.iloc[0:0]
                 periodo_str = "Storico Completo"
 
             if df_filtered.empty:
                 return False
 
-            # Group by token
             for token in sorted(df_filtered['Token'].unique()):
                 pdf.add_page()
-                pdf.set_font("Arial", "B", 16)
-                pdf.cell(190, 10, f"ESTRATTO CONTO: {token}", ln=True)
-                pdf.set_font("Arial", "", 10)
-                pdf.cell(190, 8, f"Periodo: {periodo_str}", ln=True)
-                pdf.ln(5)
+                _line(pdf, f"ESTRATTO CONTO: {token}", h=10, bold=True, size=16)
+                _line(pdf, f"Periodo: {periodo_str}", h=8, size=10)
+                pdf.ln(3)
 
-                # Saldo iniziale (movimenti antecedenti al periodo selezionato)
                 prec = df_precedente[df_precedente['Token'] == token]
-                qta_iniziale = prec[prec['Type'] == 'buy']['Amount'].sum() - \
-                               prec[prec['Type'] == 'sell']['Amount'].sum()
-                investito_iniziale = 0.0
-                for _, prow in prec[prec['Type'] == 'buy'].iterrows():
-                    factor_p = 1.0
-                    orig_p = str(prow.get('Original Currency', 'EUR'))
-                    if self.currency == "EUR" and orig_p == "USD":
-                        factor_p = self.exchange_rate
-                    investito_iniziale += prow['Amount'] * prow['Price'] * factor_p + prow['Fee'] * factor_p
+                qta_iniziale, investito_iniziale = _cost_basis_and_quantity(
+                    prec, self.exchange_rate, self.currency, self.rate_for_date
+                )
 
                 if not prec.empty:
-                    pdf.set_font("Arial", "B", 10)
-                    pdf.cell(190, 7,
+                    _line(
+                        pdf,
                         f"Saldo iniziale (ante {periodo_str.split(' - ')[0]}): "
                         f"Qta {qta_iniziale:,.6f} | Investito {investito_iniziale:,.2f} {self.valuta_pdf}",
-                        ln=True)
-                    pdf.set_font("Arial", "", 10)
+                        h=7, bold=True, size=10,
+                    )
                     pdf.ln(2)
 
                 # Table header
-                pdf.set_font("Arial", "B", 8)
-                pdf.cell(25, 8, "Data", 1)
-                pdf.cell(15, 8, "Tipo", 1)
-                pdf.cell(30, 8, "Qta", 1)
-                pdf.cell(30, 8, f"Prezzo", 1)
-                pdf.cell(30, 8, f"Totale ({self.valuta_pdf})", 1)
-                pdf.cell(60, 8, "Note", 1, ln=True)
+                pdf.set_font("Helvetica", "B", 8)
+                headers = ["Data", "Tipo", "Qta", "Prezzo", f"Totale ({self.valuta_pdf})", "Note"]
+                widths = [25, 15, 30, 30, 30, 60]
+                for i, (hdr, w) in enumerate(zip(headers, widths)):
+                    ultima = i == len(headers) - 1
+                    pdf.cell(
+                        w, 8, _pdf_safe(hdr), 1,
+                        new_x=(XPos.LMARGIN if ultima else XPos.RIGHT),
+                        new_y=(YPos.NEXT if ultima else YPos.TOP),
+                    )
 
-                # Table rows
-                pdf.set_font("Arial", "", 8)
+                pdf.set_font("Helvetica", "", 8)
                 sub = df_filtered[df_filtered['Token'] == token]
-
-                investito_f = investito_iniziale
 
                 for _, row in sub.iterrows():
                     try:
                         d_str = row['Date (UTC+1:00)'].strftime('%d/%m/%Y')
-                    except:
+                    except Exception:
                         d_str = str(row['Date (UTC+1:00)'])
-                    
-                    # Calculate converted price
-                    factor = 1.0
-                    orig = str(row.get('Original Currency', 'EUR'))
-                    if self.currency == "EUR" and orig == "USD":
-                        # Use historical rate (simplified here)
-                        factor = self.exchange_rate  # In full app, use get_rate_for_date
-                    
-                    price_hist = row['Price'] * factor
-                    val_tot_riga = row['Amount'] * price_hist
-                    
-                    if str(row['Type']).lower() == 'buy':
-                        investito_f += val_tot_riga + (row['Fee'] * factor)
-                    
-                    # Write row
-                    pdf.cell(25, 7, d_str, 1)
-                    pdf.cell(15, 7, str(row['Type'])[:4], 1)
-                    pdf.cell(30, 7, f"{row['Amount']:.6f}", 1)
-                    pdf.cell(30, 7, f"{price_hist:,.4f}", 1)
-                    pdf.cell(30, 7, f"{val_tot_riga:,.2f}", 1)
-                    
-                    # Note: accorciate con "..." se non stanno nella colonna
-                    pdf.cell(60, 7, _fit(pdf, str(row.get('Notes', '')), 60), 1, ln=True)
-                
-                # Summary
-                pdf.ln(10)
-                pdf.set_font("Arial", "B", 12)
-                pdf.cell(190, 10, "RIEPILOGO FINALE", ln=True)
-                pdf.set_font("Arial", "", 10)
-                
-                buys = sub[sub['Type'] == 'buy']
-                qta_f = qta_iniziale + buys['Amount'].sum() - sub[sub['Type'] == 'sell']['Amount'].sum()
+
+                    factor = _tx_rate(row, self.currency, self.exchange_rate, self.rate_for_date)
+                    price_hist = float(row['Price']) * factor
+                    val_tot_riga = float(row['Amount']) * price_hist
+
+                    cells = [
+                        (25, d_str),
+                        (15, str(row['Type']).upper()[:4]),
+                        (30, f"{float(row['Amount']):.6f}"),
+                        (30, f"{price_hist:,.4f}"),
+                        (30, f"{val_tot_riga:,.2f}"),
+                        (60, _fit(pdf, str(row.get('Notes', '')), 60)),
+                    ]
+                    for i, (w, val) in enumerate(cells):
+                        ultima = i == len(cells) - 1
+                        pdf.cell(
+                            w, 7, _pdf_safe(val), 1,
+                            new_x=(XPos.LMARGIN if ultima else XPos.RIGHT),
+                            new_y=(YPos.NEXT if ultima else YPos.TOP),
+                        )
+
+                pdf.ln(8)
+                _line(pdf, "RIEPILOGO FINALE", h=10, bold=True, size=12)
+
+                storico_fino_a_fine = pd.concat([prec, sub], ignore_index=True)
+                qta_f, investito_f = _cost_basis_and_quantity(
+                    storico_fino_a_fine, self.exchange_rate, self.currency, self.rate_for_date
+                )
                 val_f = qta_f * (self.live_prices.get(token, 0) * self.mult)
-                perf_f = ((val_f / investito_f) - 1) * 100 if investito_f > 0 else 0
-                
-                pdf.cell(190, 7, 
+                perf_f = ((val_f / investito_f) - 1) * 100 if investito_f > 0 else 0.0
+
+                _line(
+                    pdf,
                     f"Qta: {qta_f:,.6f} | Inv: {investito_f:,.2f} {self.valuta_pdf} | "
-                    f"Val: {val_f:,.2f} {self.valuta_pdf} | Perf: {perf_f:+.2f}%", 
-                    ln=True)
-            
-            # Save PDF
+                    f"Val: {val_f:,.2f} {self.valuta_pdf} | Perf: {perf_f:+.2f}%",
+                    h=7, size=10,
+                )
+
             pdf.output(output_path)
             return True
-            
+
         except Exception as e:
             print(f"Errore generazione PDF: {e}")
             return False

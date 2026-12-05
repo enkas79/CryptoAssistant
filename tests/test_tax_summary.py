@@ -36,3 +36,33 @@ def test_summary_include_quadro_rw_quando_forniti_i_prezzi():
     assert summary["quadro_rw"][0]["token"] == "BTC"
     assert summary["quadro_rw"][0]["valore_finale"] == pytest.approx(300.0)
     assert summary["imposta_cripto_totale"] == pytest.approx(0.6)
+
+
+def test_portfolio_value_usa_ultimo_prezzo_positivo_in_ordine_cronologico():
+    # Simulazione DB ordinato decrescente con ultima riga di staking a prezzo 0:
+    # il valore deve usare 30000 (prezzo piu' recente > 0), non 10000 ne' 0.
+    df = _df([
+        ["2025-06-01", "BTC", "buy", 0.5, 0.0, 0.0, "EUR"],
+        ["2025-03-01", "BTC", "buy", 0.5, 30000.0, 0.0, "EUR"],
+        ["2024-01-01", "BTC", "buy", 1.0, 10000.0, 0.0, "EUR"],
+    ])
+    calc = TaxCalculator(country_code="IT")
+
+    result = calc.calculate_taxes(df, 2025)
+
+    # 2.0 BTC * 30000 = 60000 > soglia RW 15000 -> declaration_required = True
+    assert calc._calculate_portfolio_value(df, 2025) == pytest.approx(60000.0)
+    assert result.declaration_required is True
+
+
+def test_vendita_superiore_ai_lotti_aggiunge_nota_avviso():
+    df = _df([
+        ["2025-01-10", "BTC", "buy", 0.5, 20000.0, 0.0, "EUR"],
+        ["2025-06-10", "BTC", "sell", 1.0, 30000.0, 0.0, "EUR"],
+    ])
+    calc = TaxCalculator(country_code="IT")
+
+    result = calc.calculate_taxes(df, 2025)
+
+    assert any("storico incompleto" in n for n in result.notes)
+

@@ -73,3 +73,21 @@ def test_non_tocca_i_trasferimenti_in_uscita_a_zero():
 
     assert out.loc[0, "Price"] == pytest.approx(0.0)
     assert report["aggiornate"] == 0
+
+
+def test_annullamento_interrompe_subito_e_segna_annullato():
+    df = _df([
+        ["2025-01-10", "ETH", "buy", 1.0, 0.0, 0.0, "EUR"],
+        ["2025-06-01", "ETH", "buy", 0.5, 0.0, 0.0, "EUR"],
+    ])
+    df['Date (UTC+1:00)'] = pd.to_datetime(df['Date (UTC+1:00)'])
+
+    out, report = rivaluta_transazioni(
+        df, _prezzi_finti({("ETH", "2025-01-10"): 2000.0}),
+        mode="missing", cancel_cb=lambda: True,
+    )
+
+    assert report["annullato"] is True
+    assert report["aggiornate"] == 0
+    assert out.loc[0, "Price"] == pytest.approx(0.0)
+

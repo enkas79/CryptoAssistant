@@ -45,6 +45,7 @@ class CoinGeckoAPI:
         "ADA": "cardano",
         "DOT": "polkadot",
         "MATIC": "matic-network",
+        "POL": "polygon-ecosystem-token",
         "AVAX": "avalanche-2",
         "XRP": "ripple",
         "DOGE": "dogecoin",
@@ -55,6 +56,27 @@ class CoinGeckoAPI:
         "INJ": "injective-protocol",
         "ONDO": "ondo-finance",
         "JUP": "jupiter-exchange-solana",
+        "CRO": "crypto-com-chain",
+        "NEXO": "nexo",
+        "ATOM": "cosmos",
+        "ALGO": "algorand",
+        "ARB": "arbitrum",
+        "OP": "optimism",
+        "BCH": "bitcoin-cash",
+        "UNI": "uniswap",
+        "FIL": "filecoin",
+        "HBAR": "hedera-hashgraph",
+        "ICP": "internet-computer",
+        "VET": "vechain",
+        "MKR": "maker",
+        "LDO": "lido-dao",
+        "APT": "aptos",
+        "QNT": "quant-network",
+        "ETC": "ethereum-classic",
+        "SHIB": "shiba-inu",
+        "PEPE": "pepe",
+        "TIA": "celestia",
+        "FET": "fetch-ai",
     }
 
     def __init__(self, cache_path: Optional[str] = None, api_key: Optional[str] = None):
@@ -115,7 +137,7 @@ class CoinGeckoAPI:
                     timeout=self.REQUEST_TIMEOUT,
                     headers=self._headers,
                 )
-                if resp.status_code == 429:  # rate limit: attende e riprova
+                if getattr(resp, "status_code", 200) == 429:  # rate limit: attende e riprova
                     time.sleep(6 * (tentativo + 1))
                     continue
                 payload = resp.json()
@@ -149,22 +171,33 @@ class CoinGeckoAPI:
         # margine di 2 giorni per coprire i bordi
         frm = _ts(start_date) - 172800
         to = _ts(end_date) + 172800
-        try:
-            resp = requests.get(
-                f"{self.BASE_URL}/coins/{coin_id}/market_chart/range",
-                params={"vs_currency": vs, "from": frm, "to": to},
-                timeout=self.REQUEST_TIMEOUT,
-                headers=self._headers,
-            )
-            payload = resp.json()
-            punti = payload.get("prices") or []
-        except Exception:
-            return {}
+        punti = []
+        for tentativo in range(4):
+            try:
+                resp = requests.get(
+                    f"{self.BASE_URL}/coins/{coin_id}/market_chart/range",
+                    params={"vs_currency": vs, "from": frm, "to": to},
+                    timeout=self.REQUEST_TIMEOUT,
+                    headers=self._headers,
+                )
+                if getattr(resp, "status_code", 200) == 429:
+                    time.sleep(6 * (tentativo + 1))
+                    continue
+                payload = resp.json()
+                punti = payload.get("prices") or []
+                break
+            except Exception:
+                return {}
 
         serie: Dict[str, float] = {}
         for ts_ms, price in punti:
-            giorno = datetime.fromtimestamp(ts_ms / 1000, tz=timezone.utc).strftime("%Y-%m-%d")
-            serie[giorno] = float(price)  # ultimo punto del giorno prevale
+            dt = datetime.fromtimestamp(ts_ms / 1000, tz=timezone.utc)
+            giorno = dt.strftime("%Y-%m-%d")
+            p = float(price)
+            serie[giorno] = p  # ultimo punto del giorno prevale
+            self._cache[f"{coin_id}|{dt.strftime('%d-%m-%Y')}|{vs}"] = p
+        if serie:
+            self._save_cache()
         return serie
 
     def get_prices_for_year_bounds(

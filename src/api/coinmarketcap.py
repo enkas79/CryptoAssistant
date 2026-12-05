@@ -142,7 +142,11 @@ class CoinMarketCapAPI:
             ts = q.get("timestamp", "")[:10]
             price = q.get("quote", {}).get(convert, {}).get("price")
             if ts and price is not None:
-                serie[ts] = float(price)
+                p = float(price)
+                serie[ts] = p
+                self._cache[f"{sym}|{ts}|{convert}"] = p
+        if serie:
+            self._save_cache()
         return serie
 
     def get_prices_for_year_bounds(
@@ -162,36 +166,53 @@ class CoinMarketCapAPI:
                 prices_end[sym] = pe
         return prices_start, prices_end
 
+    def _fetch_live_batch(self, symbols: List[str], convert: str) -> Optional[Dict[str, float]]:
+        params = {'symbol': ",".join(symbols), 'convert': convert}
+        response = requests.get(
+            self.BASE_URL,
+            headers=self.headers,
+            params=params,
+            timeout=self.REQUEST_TIMEOUT
+        ).json()
+        if 'data' not in response:
+            return None
+        out = {}
+        for symbol in symbols:
+            try:
+                entry = response['data'][symbol]
+                if isinstance(entry, list):
+                    entry = entry[0] if entry else {}
+                price = entry['quote'][convert]['price']
+                out[symbol] = price if price is not None else 0
+            except (KeyError, IndexError, TypeError):
+                out[symbol] = 0
+        return out
+
     def get_live_prices(self, symbols, convert="USD"):
         """
         Fetch live prices for a list of cryptocurrency symbols.
-
-        Args:
-            symbols (list): List of cryptocurrency symbols (e.g., ["BTC", "ETH"]).
-            convert (str): Currency to convert prices to (default: "USD").
-
-        Returns:
-            dict: Dictionary of {symbol: price} in the target currency.
+        Se la chiamata batch fallisce per un simbolo non riconosciuto da CMC,
+        riprova per singolo simbolo in modo da non azzerare gli altri asset.
         """
+        clean_symbols = [str(s).strip().upper() for s in symbols if str(s).strip()]
         prices = {symbol: 0 for symbol in symbols}
+        if not clean_symbols:
+            return prices
         try:
-            params = {'symbol': ",".join(symbols), 'convert': convert}
-            response = requests.get(
-                self.BASE_URL,
-                headers=self.headers,
-                params=params,
-                timeout=self.REQUEST_TIMEOUT
-            ).json()
+            batch = self._fetch_live_batch(clean_symbols, convert)
+            if batch is not None:
+                for orig in symbols:
+                    prices[orig] = batch.get(str(orig).strip().upper(), 0)
+                return prices
 
-            if 'data' in response:
-                for symbol in symbols:
-                    try:
-                        price = response['data'][symbol]['quote'][convert]['price']
-                        prices[symbol] = price if price is not None else 0
-                    except KeyError:
-                        prices[symbol] = 0
-            else:
-                print(f"Errore API CoinMarketCap: {response.get('status', {}).get('error_message', 'Unknown error')}")
+            # Fallback per singolo simbolo se il batch e' stato rifiutato
+            for orig in symbols:
+                sym = str(orig).strip().upper()
+                if not sym:
+                    continue
+                single = self._fetch_live_batch([sym], convert)
+                if single is not None:
+                    prices[orig] = single.get(sym, 0)
         except Exception as e:
             print(f"Errore API CoinMarketCap: {e}")
 

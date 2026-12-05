@@ -91,3 +91,7 @@ def test_dati_da_summary_costruisce_le_strutture():
     assert vendite[0].denominazione.endswith("BTC") or "BTC" in vendite[0].denominazione
     assert vendite[0].plusvalenze[0][1] == 1650.0
     assert vendite[0].vendite[0][2] == 3250.0
+    # Nessun acquisto nel 2025 (lotti da anni precedenti): controvalore_carico calcolato dai lotti venduti
+    assert vendite[0].pmc == 32000.0
+    assert vendite[0].controvalore_carico == 1600.0
+

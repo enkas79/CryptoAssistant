@@ -65,3 +65,16 @@ def get_live_exchange_rate(base="USD", target="EUR"):
     except Exception as e:
         print(f"Errore download tasso live: {e}")
         return 0.92  # Fallback
+
+
+class LiveRateWorker(QThread):
+    """Scarica il tasso di cambio live in background senza bloccare la GUI."""
+    finished = pyqtSignal(float)
+
+    def __init__(self, base="USD", target="EUR"):
+        super().__init__()
+        self.base = base
+        self.target = target
+
+    def run(self):
+        self.finished.emit(get_live_exchange_rate(base=self.base, target=self.target))
