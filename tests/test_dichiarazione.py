@@ -14,9 +14,9 @@ def _testo(path):
 
 def _anagrafica():
     return Anagrafica(
-        nome="MARTINI ENRICO", nato_a="Castelfranco Veneto (TV)", nato_il="31/10/1979",
-        codice_fiscale="MRTNRC79R31C111I", residente_a="Loria (TV)", indirizzo="via Sile 21B",
-        caf="Caf Veneto Srl - CAAF CGIL NORDEST", luogo="Castelfranco Veneto", data="05/09/2026",
+        nome="ROSSI MARIO", nato_a="Roma (RM)", nato_il="01/01/1980",
+        codice_fiscale="XXXXXX00X00X000X", residente_a="Roma (RM)", indirizzo="via Esempio 1",
+        caf="CAF Esempio Srl", luogo="Roma", data="05/09/2026",
     )
 
 
@@ -42,7 +42,7 @@ def test_genera_docx_con_le_sezioni_principali(tmp_path):
 
     assert ok is True and out.exists()
     assert "DICHIARAZIONE SOSTITUTIVA" in txt
-    assert "MARTINI ENRICO" in txt and "MRTNRC79R31C111I" in txt
+    assert "ROSSI MARIO" in txt and "XXXXXX00X00X000X" in txt
     assert "DICHIARA ED ATTESTA" in txt
     assert "Ethereum (ETH)" in txt and "7.953,82" in txt and "12.310,26" in txt
     assert "solo ai fini del monitoraggio" in txt          # BTC bollo autoliquidato
@@ -50,8 +50,8 @@ def test_genera_docx_con_le_sezioni_principali(tmp_path):
     assert "staking" in txt                                  # CRO
     assert "prezzo medio di carico di 32.146,29" in txt
     assert "plusvalenza imponibile pari a 1.488,89" in txt
-    assert "esonerare" in txt and "CAAF CGIL NORDEST" in txt
-    assert "Castelfranco Veneto, 05/09/2026" in txt
+    assert "esonerare" in txt and "CAF Esempio Srl" in txt
+    assert "Roma, 05/09/2026" in txt
 
 
 def test_franchigia_2000_solo_fino_al_2024(tmp_path):
@@ -103,3 +103,28 @@ def test_prezzo_unitario_minore_di_uno_conserva_decimali(tmp_path):
     txt = _testo(out)
     assert "prezzo medio di carico di 0,03306 EUR" in txt
 
+
+
+def test_posizione_chiusa_perdita_e_clausola_patrimoni(tmp_path):
+    summary = {
+        "year": 2025,
+        "quadro_rw": [{"token": "BTC", "quantita_iniziale": 1.0, "valore_iniziale": 90000.0,
+                       "quantita_finale": 0.0, "valore_finale": 50000.0}],
+        "taxable_transactions": [{"date": "01/02/2025", "token": "BTC", "amount": 1.0,
+                                  "buy_price": 50500.0, "gain": -500.0}],
+        "all_transactions": [{"date": "01/02/2025", "token": "BTC", "type": "sell", "amount": 1.0,
+                              "price": 50000.0, "total": 50000.0}],
+    }
+    assets, vendite = dati_da_summary(summary)
+    out = tmp_path / "x.docx"
+
+    genera_dichiarazione_docx(_anagrafica(), assets, vendite, 2025, str(out))
+    txt = _testo(out)
+    assert "pari a 0,00 EUR alla data del 31/12/2025, essendo stata interamente ceduta" in txt
+    assert "per un controvalore di 50.000,00 EUR;" in txt
+    assert "minusvalenza pari a 500,00 EUR" in txt and "plusvalenza" not in txt
+    assert "altri patrimoni esteri" not in txt
+
+    genera_dichiarazione_docx(_anagrafica(), assets, vendite, 2025, str(out),
+                              nessun_altro_patrimonio_estero=True)
+    assert "Di non possedere altri patrimoni esteri" in _testo(out)

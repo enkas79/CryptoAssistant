@@ -134,6 +134,12 @@ class DichiarazioneDialog(QDialog):
             label_vendite.setWordWrap(True)
             clayout.addWidget(label_vendite)
 
+        # Affermazione resa sotto responsabilita' penale: solo se confermata.
+        self.chk_patrimoni = QCheckBox(
+            "Dichiaro di non possedere altri patrimoni esteri (immobiliari, mobiliari o finanziari)"
+        )
+        clayout.addWidget(self.chk_patrimoni)
+
         # Pulsanti fissi fuori dallo scroll, sempre visibili anche a finestra piccola.
         buttons = QDialogButtonBox()
         b_gen = buttons.addButton("Genera .docx", QDialogButtonBox.ButtonRole.AcceptRole)
@@ -171,6 +177,11 @@ class DichiarazioneDialog(QDialog):
         cella(COL_WALLET, a.wallet)
         cella(COL_VI, f"{a.valore_iniziale:.2f}" if a.valore_iniziale else "")
         cella(COL_VF, f"{a.valore_finale:.2f}" if a.valore_finale else "")
+        if a.corrispettivo is not None:
+            item_vf = self.tabella.item(riga, COL_VF)
+            item_vf.setText("0.00")
+            item_vf.setData(Qt.ItemDataRole.UserRole, a.corrispettivo)
+            item_vf.setToolTip(f"Posizione chiusa nell'anno per {a.corrispettivo:,.2f} EUR")
         d, q, c = a.acquisto if a.acquisto else ("", "", "")
         cella(COL_DACQ, d)
         cella(COL_QACQ, q if q == "" else f"{float(q):.8f}".rstrip("0").rstrip("."))
@@ -216,12 +227,16 @@ class DichiarazioneDialog(QDialog):
             if dacq:
                 acquisto = (dacq, self._f(self.tabella.item(r, COL_QACQ)),
                             self._f(self.tabella.item(r, COL_CACQ)))
+            item_vf = self.tabella.item(r, COL_VF)
+            valore_finale = self._f(item_vf)
             wallet_item = self.tabella.item(r, COL_WALLET)
             out.append(AssetRW(
                 denominazione=denom,
                 wallet=wallet_item.text().strip() if wallet_item else "",
                 valore_iniziale=self._f(self.tabella.item(r, COL_VI)),
-                valore_finale=self._f(self.tabella.item(r, COL_VF)),
+                valore_finale=valore_finale,
+                # Se l'utente inserisce un valore al 31/12 la posizione non e' piu' chiusa.
+                corrispettivo=item_vf.data(Qt.ItemDataRole.UserRole) if item_vf and not valore_finale else None,
                 acquisto=acquisto,
                 staking=self.tabella.cellWidget(r, COL_STK).isChecked(),
                 solo_monitoraggio=self.tabella.cellWidget(r, COL_MON).isChecked(),
@@ -258,7 +273,8 @@ class DichiarazioneDialog(QDialog):
         ]
 
         ok = genera_dichiarazione_docx(
-            Anagrafica(**dati), assets, vendite, anno, path
+            Anagrafica(**dati), assets, vendite, anno, path,
+            nessun_altro_patrimonio_estero=self.chk_patrimoni.isChecked(),
         )
         if ok:
             QMessageBox.information(self, "Dichiarazione", "Documento generato.\n"

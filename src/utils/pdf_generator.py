@@ -176,7 +176,7 @@ class FiscalReportGenerator:
 
                     cells = [
                         (25, d_str),
-                        (15, str(row['Type']).upper()[:4]),
+                        (15, {'transfer_in': 'DEP', 'transfer_out': 'PREL'}.get(row['Type'], str(row['Type']).upper()[:4])),
                         (30, f"{float(row['Amount']):.6f}"),
                         (30, _fmt_price(price_hist)),
                         (30, f"{val_tot_riga:,.2f}"),
@@ -327,7 +327,7 @@ class FiscalReportGenerator:
             if all_transactions:
                 pdf.add_page()
                 _line(pdf, "DETTAGLIO DI TUTTE LE COMPRAVENDITE DELL'ANNO", h=8, bold=True, size=12)
-                _line(pdf, "Include acquisti, vendite e swap crypto/crypto (registrati come vendita + acquisto).", h=5, size=9)
+                _line(pdf, "Include gli swap crypto/crypto (vendita + acquisto), anche quando non generano plusvalenza.", h=5, size=9)
                 pdf.ln(1)
 
                 w_all = [22, 16, 12, 24, 26, 24, 66]

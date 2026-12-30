@@ -7,6 +7,12 @@ import pandas as pd
 from typing import Callable, Dict, Optional, Tuple
 
 
+def signed_amounts(df: pd.DataFrame) -> pd.Series:
+    """Variazione della quantità posseduta: +buy, -sell, 0 per trasferimenti e tipi ignoti."""
+    segno = df['Type'].astype(str).str.lower().map({'buy': 1.0, 'sell': -1.0}).fillna(0.0)
+    return df['Amount'] * segno
+
+
 def _rate_for_row(row, exchange_rate: float, rate_for_date: Optional[Callable] = None) -> float:
     """Tasso USD->EUR da usare per una riga: quello storico alla data della
     transazione se è disponibile un lookup, altrimenti quello (odierno)
@@ -395,12 +401,15 @@ def calculate_invested_over_time(
         return [], []
 
     def row_flow(row) -> float:
+        tx_type = str(row['Type']).lower()
+        if tx_type not in ('buy', 'sell'):
+            return 0.0
         price = row['Price']
         rate = _tx_rate(row, currency, exchange_rate, rate_for_date)
         f_rate = _fee_rate(row, currency, exchange_rate, rate_for_date)
         gross = row['Amount'] * price * rate
         fee = row['Fee'] * f_rate
-        return (gross + fee) if str(row['Type']).lower() == 'buy' else -(gross - fee)
+        return (gross + fee) if tx_type == 'buy' else -(gross - fee)
 
     flows = df.apply(row_flow, axis=1)
     days = df['Date (UTC+1:00)'].dt.date

@@ -40,6 +40,7 @@ class AssetRW:
     acquisto: Optional[Tuple[str, float, float]] = None
     staking: bool = False
     solo_monitoraggio: bool = False   # imposta di bollo gia' autoliquidata
+    corrispettivo: Optional[float] = None  # valorizzato se la posizione si e' chiusa nell'anno
 
 
 @dataclass
@@ -119,11 +120,16 @@ def dati_da_summary(
             d = acq_anno[tok]
             data_lbl = d["prima_data"] if d["n"] == 1 else f"nel corso del {anno}"
             acq = (data_lbl, d["qta"], d["costo"])
+        # Per le posizioni chiuse il Quadro RW usa il corrispettivo come valore
+        # finale: qui va tenuto distinto, perche' al 31/12 il saldo era zero.
+        chiusa = r.get("quantita_finale", 0.0) <= 1e-9
+        valore_finale = float(r.get("valore_finale", 0.0))
         assets.append(AssetRW(
             denominazione=denom(tok),
             wallet=wallet_map.get(tok, ""),
             valore_iniziale=float(r.get("valore_iniziale", 0.0)),
-            valore_finale=float(r.get("valore_finale", 0.0)),
+            valore_finale=0.0 if chiusa else valore_finale,
+            corrispettivo=valore_finale if chiusa else None,
             acquisto=acq,
             staking=tok in staking,
             solo_monitoraggio=tok in solo_monitoraggio,
@@ -132,7 +138,7 @@ def dati_da_summary(
     # Vendite: raggruppa per token le cessioni dell'anno e le plusvalenze LIFO/PMC.
     vendite_per_tok: Dict[str, List[Tuple[str, float, float]]] = {}
     for tx in summary.get("all_transactions", []):
-        if str(tx.get("type", "")).lower() == "sell" and tx.get("price"):
+        if str(tx.get("type", "")).lower() == "sell" and tx.get("price") and not tx.get("neutral_swap"):
             vendite_per_tok.setdefault(tx["token"], []).append(
                 (str(tx["date"]), float(tx["amount"]), float(tx["total"]))
             )
@@ -170,6 +176,7 @@ def genera_dichiarazione_docx(
     anno: int,
     output_path: str,
     note_extra: Optional[List[str]] = None,
+    nessun_altro_patrimonio_estero: bool = False,
 ) -> bool:
     """Scrive la dichiarazione in `output_path` (.docx). True se riesce."""
     try:
@@ -210,6 +217,11 @@ def genera_dichiarazione_docx(
         par()
 
         for asset in assets_rw:
+            fine = f"pari a {_eur(asset.valore_finale)} EUR"
+            chiusura = "" if asset.corrispettivo is None else (
+                f", essendo stata interamente ceduta o permutata nel corso del {anno} "
+                f"per un controvalore di {_eur(asset.corrispettivo)} EUR"
+            )
             if asset.acquisto:
                 data_a, qta_a, ctv_a = asset.acquisto
                 quando = f"in data {data_a}" if "/" in str(data_a) else f"{data_a}"
@@ -217,7 +229,7 @@ def genera_dichiarazione_docx(
                 punto(
                     f"Di aver acquistato criptoattivita' denominata {asset.denominazione} {quando} "
                     f"per {_num(qta_a)} {unita} al controvalore di {_eur(ctv_a)} EUR "
-                    f"mentre il controvalore al 31/12/{anno} era pari a {_eur(asset.valore_finale)} EUR;"
+                    f"mentre il controvalore al 31/12/{anno} era {fine}{chiusura};"
                 )
                 continue
 
@@ -226,7 +238,7 @@ def genera_dichiarazione_docx(
                 f"{' detenuta presso ' + asset.wallet if asset.wallet else ''}"
                 f"{' soggetta a vincolo di disponibilità (staking)' if asset.staking else ''}"
                 f" era pari a {_eur(asset.valore_iniziale)} EUR alla data del 01/01/{anno} "
-                f"mentre il valore era pari a {_eur(asset.valore_finale)} EUR alla data del 31/12/{anno};"
+                f"mentre il valore era {fine} alla data del 31/12/{anno}{chiusura};"
             )
             if asset.solo_monitoraggio:
                 frase += (
@@ -246,19 +258,23 @@ def genera_dichiarazione_docx(
                 f"Tale criptoattivita' era detenuta ad un prezzo medio di carico di {_price(v.pmc)} EUR "
                 f"per un controvalore di {_eur(v.controvalore_carico)} EUR."
             )
-            if v.plusvalenze:
-                plus = " e ".join(f"pari a {_eur(g)} EUR in data {d}" for d, g in v.plusvalenze)
+            plus = " e ".join(f"pari a {_eur(g)} EUR in data {d}" for d, g in v.plusvalenze if g >= 0)
+            minus = " e ".join(f"pari a {_eur(-g)} EUR in data {d}" for d, g in v.plusvalenze if g < 0)
+            if plus:
                 coda = ", da indicare al lordo della franchigia di 2000 EUR;" if anno <= 2024 \
                     else ", da indicare nel quadro RT (Sezione V) della dichiarazione dei redditi;"
                 punto(f"Che le suddette vendite hanno determinato una plusvalenza imponibile {plus}{coda}")
+            if minus:
+                punto(f"Che le suddette vendite hanno determinato una minusvalenza {minus};")
 
         for n in (note_extra or []):
             punto(n)
 
         punto("Che in caso di accertamento da parte dell'agenzia delle entrate e' in grado di "
               "produrre documentazione che comprova quanto dichiarato con la presente autodichiarazione;")
-        punto("Di non possedere altri patrimoni esteri, sia di natura immobiliare che mobiliare o "
-              "finanziaria, in qualunque nazione o stato estero detenuti;")
+        if nessun_altro_patrimonio_estero:
+            punto("Di non possedere altri patrimoni esteri, sia di natura immobiliare che mobiliare o "
+                  "finanziaria, in qualunque nazione o stato estero detenuti;")
         punto("Che e' stato informato che l'infedele presentazione della dichiarazione dei redditi da "
               "parte del contribuente comporta l'erogazione di sanzioni ed interessi oltre il pagamento "
               "delle imposte dovute a seguito della liquidazione della posizione fiscale da parte "

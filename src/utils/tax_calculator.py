@@ -3,7 +3,8 @@ Tax Calculator Module for CryptoAssistant
 Calculates taxes for cryptocurrency transactions based on country-specific rules.
 """
 
-from dataclasses import dataclass, field
+from collections import defaultdict, deque
+from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
 from datetime import date, datetime
 import pandas as pd
@@ -12,7 +13,8 @@ import pandas as pd
 # sul valore di fine periodo, rapportato ai giorni di detenzione e alla quota.
 IVAFE_RATE = 0.002
 
-from data.tax_rules import TaxRule, TaxCalculationResult, TaxRulesManager
+from data.tax_rules import E_MONEY_TOKENS, TaxRule, TaxCalculationResult, TaxRulesManager
+from utils.calculations import signed_amounts
 from utils.currency import lookup_rate_for_date
 
 
@@ -238,6 +240,7 @@ class TaxCalculator:
 
         # Tutte le compravendite dell'anno (buy e sell, incluso crypto/crypto),
         # a prescindere dal loro esito ai fini FIFO/plusvalenza.
+        neutral = self._neutral_swaps(df_anno)
         all_transactions = [
             {
                 "date": row['Date (UTC+1:00)'].strftime("%d/%m/%Y"),
@@ -246,7 +249,8 @@ class TaxCalculator:
                 "amount": row['Amount'],
                 "price": row['Price'],
                 "total": row['Amount'] * row['Price'],
-                "notes": row.get('Notes', '')
+                "notes": row.get('Notes', ''),
+                "neutral_swap": row.get('Swap ID') in neutral
             }
             for _, row in df_anno.sort_values('Date (UTC+1:00)').iterrows()
             if str(row['Type']).lower() in ('buy', 'sell')
@@ -300,6 +304,11 @@ class TaxCalculator:
                     f"{len(exempt_events)} transazioni esenti per detenzione > {self.rule.holding_period_exemption} anni."
                 )
         
+        if neutral:
+            notes.append(
+                f"{len(neutral)} permute tra cripto-attività senza plusvalenza: il costo passa alla cripto ricevuta."
+            )
+
         if minusvalenze > 0:
             notes.append(
                 f"Minusvalenze dell'anno compensate con le plusvalenze: €{minusvalenze:,.2f}."
@@ -365,112 +374,105 @@ class TaxCalculator:
         - Le vendite con prezzo <= 0 (trasferimenti tra wallet, fee di rete)
           NON sono cessioni a titolo oneroso: non generano plusvalenza/minusvalenza,
           ma riducono la quantità disponibile.
+        - I token sono elaborati insieme, in ordine cronologico: una permuta
+          neutra (`_neutral_swaps`) sposta il costo da un token all'altro.
         """
         method = self._cost_basis_method().upper()
         taxable_events: List[TaxableEvent] = []
+        neutral = self._neutral_swaps(df)
+        # Lotti aperti per token, dal piu' vecchio: [quantità, costo unitario, data].
+        # Col PMC ogni token ha un solo lotto, che assorbe i nuovi acquisti.
+        lots: Dict[str, deque] = defaultdict(deque)
 
-        for token in df['Token'].unique():
-            token_df = df[df['Token'] == token].sort_values('Date (UTC+1:00)', kind='stable')
-            tipo = token_df['Type'].astype(str).str.lower()
+        def add_lot(token: str, qty: float, unit_cost: float, when) -> None:
+            pool = lots[token]
+            if method == 'PMC' and pool:
+                old_qty, old_cost, _ = pool[0]
+                pool[0] = [old_qty + qty, (old_qty * old_cost + qty * unit_cost) / (old_qty + qty), when]
+            elif qty > 0:
+                pool.append([qty, unit_cost, when])
 
-            if method == 'PMC':
-                # Media ponderata: accumula gli acquisti (inclusi quelli a costo 0)
-                # e scarica proporzionalmente alle vendite. Le vendite a prezzo <= 0
-                # riducono la quantità senza generare TaxableEvent.
-                qty_pool = 0.0
-                cost_pool = 0.0
-                for _, row in token_df.iterrows():
-                    tx_type = str(row['Type']).lower()
-                    amt = float(row['Amount'])
-                    price = float(row['Price'])
-                    if tx_type == 'buy':
-                        qty_pool += amt
-                        if price > 0:
-                            cost_pool += amt * price
-                    elif tx_type == 'sell':
-                        if qty_pool <= 1e-12:
-                            if price > 0 and unmatched_out is not None and (
-                                year_filter is None or row['Date (UTC+1:00)'].year == year_filter
-                            ):
-                                unmatched_out[token] = unmatched_out.get(token, 0.0) + amt
-                            continue
-                        pmc = cost_pool / qty_pool
-                        match_amt = min(amt, qty_pool)
-                        if price > 0:
-                            if amt - match_amt > 1e-9 and unmatched_out is not None and (
-                                year_filter is None or row['Date (UTC+1:00)'].year == year_filter
-                            ):
-                                unmatched_out[token] = unmatched_out.get(token, 0.0) + (amt - match_amt)
-                            taxable_events.append(TaxableEvent(
-                                date=row['Date (UTC+1:00)'],
-                                token=token,
-                                amount=match_amt,
-                                buy_price=pmc,
-                                sell_price=price,
-                                gain=(price - pmc) * match_amt,
-                                fee=float(row.get('Fee', 0) or 0) * (match_amt / amt if amt > 0 else 1.0),
-                                holding_days=0,
-                            ))
-                        cost_pool -= pmc * match_amt
-                        qty_pool -= match_amt
-                        if qty_pool <= 1e-12:
-                            qty_pool = 0.0
-                            cost_pool = 0.0
+        def take(token: str, qty: float) -> Tuple[List[Tuple[float, float, datetime]], float]:
+            """Scarica `qty` dai lotti; restituisce (lotti consumati, quantità scoperta)."""
+            pool = lots[token]
+            idx = -1 if method == 'LIFO' else 0
+            taken = []
+            while qty > 1e-12 and pool:
+                lot = pool[idx]
+                used = min(qty, lot[0])
+                taken.append((used, lot[1], lot[2]))
+                lot[0] -= used
+                qty -= used
+                if lot[0] <= 1e-12:
+                    del pool[idx]
+            return taken, qty
+
+        # A parita' di istante gli acquisti precedono vendite e permute.
+        # shortcut: permute concatenate nello stesso secondo seguono l'ordine del CSV;
+        # ordinarle per dipendenza se compaiono falsi "storico incompleto".
+        rows = df[df['Type'].astype(str).str.lower().isin(['buy', 'sell'])].copy()
+        rows['_ord'] = (rows['Type'].astype(str).str.lower() == 'sell').astype(int)
+        rows = rows.sort_values(['Date (UTC+1:00)', '_ord'], kind='stable')
+
+        for row in rows.to_dict('records'):
+            token, when = row['Token'], row['Date (UTC+1:00)']
+            amount, price = float(row['Amount']), float(row['Price'])
+            swap_buy = neutral.get(row.get('Swap ID'))
+
+            if row['_ord'] == 0:
+                if swap_buy is None:  # il lato acquisto di una permuta entra insieme alla vendita
+                    add_lot(token, amount, max(price, 0.0), when)
                 continue
 
-            buy_list = token_df[tipo == 'buy'].to_dict('records')
-            sell_list = token_df[tipo == 'sell'].to_dict('records')
+            taken, uncovered = take(token, amount)
+            if (swap_buy is not None or price > 0) and uncovered > 1e-9 and unmatched_out is not None and (
+                year_filter is None or when.year == year_filter
+            ):
+                unmatched_out[token] = unmatched_out.get(token, 0.0) + uncovered
 
-            for sell in sell_list:
-                sell_date = sell['Date (UTC+1:00)']
-                sell_amount = float(sell['Amount'])
-                sell_price = float(sell['Price'])
-                is_taxable_sell = sell_price > 0
-                remaining_amount = sell_amount
+            if swap_buy is not None:
+                # Permuta neutra: il costo dei lotti ceduti passa alla cripto ricevuta.
+                qty_in = float(swap_buy['Amount'])
+                if qty_in > 0:
+                    add_lot(swap_buy['Token'], qty_in, sum(q * c for q, c, _ in taken) / qty_in, when)
+                continue
 
-                # Lotti disponibili: acquistati non dopo la vendita e non esauriti.
-                available = [
-                    b for b in buy_list
-                    if b['Amount'] > 0 and b['Date (UTC+1:00)'] <= sell_date
-                ]
-                if method == 'LIFO':
-                    available = list(reversed(available))
-
-                for buy in available:
-                    if remaining_amount <= 1e-12:
-                        break
-
-                    match_amount = min(remaining_amount, buy['Amount'])
-                    buy_date = buy['Date (UTC+1:00)']
-                    buy_price = max(float(buy['Price']), 0.0)
-
-                    if is_taxable_sell:
-                        gain = (sell_price - buy_price) * match_amount
-                        holding_days = (
-                            (sell_date - buy_date).days
-                            if isinstance(sell_date, datetime) and isinstance(buy_date, datetime)
-                            else 0
-                        )
-                        taxable_events.append(TaxableEvent(
-                            date=sell_date,
-                            token=token,
-                            amount=match_amount,
-                            buy_price=buy_price,
-                            sell_price=sell_price,
-                            gain=gain,
-                            fee=float(sell.get('Fee', 0) or 0) * (match_amount / sell_amount) if sell_amount > 0 else 0,
-                            holding_days=holding_days,
-                        ))
-
-                    buy['Amount'] -= match_amount
-                    remaining_amount -= match_amount
-
-                if is_taxable_sell and remaining_amount > 1e-9 and unmatched_out is not None and (
-                    year_filter is None or (isinstance(sell_date, datetime) and sell_date.year == year_filter)
-                ):
-                    unmatched_out[token] = unmatched_out.get(token, 0.0) + remaining_amount
+            if price <= 0:
+                continue
+            for qty, unit_cost, bought in taken:
+                taxable_events.append(TaxableEvent(
+                    date=when,
+                    token=token,
+                    amount=qty,
+                    buy_price=unit_cost,
+                    sell_price=price,
+                    gain=(price - unit_cost) * qty,
+                    fee=float(row.get('Fee', 0) or 0) * (qty / amount),
+                    holding_days=0 if method == 'PMC' else (when - bought).days,
+                ))
 
         return taxable_events
+
+    def _neutral_swaps(self, df: pd.DataFrame) -> Dict[str, Dict]:
+        """
+        Permute cripto/cripto fiscalmente irrilevanti: {Swap ID: riga acquistata}.
+
+        In Italia dal 2023 lo scambio tra cripto-attività con eguali
+        caratteristiche e funzioni non è realizzo (art. 67 c. 1 lett. c-sexies
+        TUIR); lo è quello tra una cripto e un token di moneta elettronica.
+        """
+        if self.rule.country_code != 'IT' or 'Swap ID' not in df.columns:
+            return {}
+        swaps = df[(df['Swap ID'].fillna('') != '') & (df['Date (UTC+1:00)'].dt.year >= 2023)]
+        out = {}
+        for swap_id, legs in swaps.groupby('Swap ID'):
+            by_type = {r['Type']: r for r in legs.to_dict('records')}
+            # Se l'utente ha eliminato un lato, l'altro torna una normale compravendita.
+            if set(by_type) != {'buy', 'sell'}:
+                continue
+            if (by_type['buy']['Token'] in E_MONEY_TOKENS) == (by_type['sell']['Token'] in E_MONEY_TOKENS):
+                out[swap_id] = by_type['buy']
+        return out
 
     def zero_price_rows(self, df: pd.DataFrame, year: int) -> List[Dict]:
         """
@@ -513,13 +515,10 @@ class TaxCalculator:
         out: List[Tuple[str, float, float]] = []
         for token in sorted(df['Token'].unique()):
             tdf = df[df['Token'] == token]
-            delta = tdf.apply(
-                lambda r: r['Amount'] if str(r['Type']).lower() == 'buy' else -r['Amount'],
-                axis=1,
-            )
+            delta = signed_amounts(tdf)
             qty_start = max(delta[tdf['Date (UTC+1:00)'] < year_start].sum(), 0.0)
             qty_end = max(delta.sum(), 0.0)
-            movimentato = (tdf['Date (UTC+1:00)'].dt.year == year).any()
+            movimentato = (delta[tdf['Date (UTC+1:00)'].dt.year == year] != 0).any()
             if qty_start <= 1e-9 and qty_end <= 1e-9 and not movimentato:
                 continue
             out.append((token, float(qty_start), float(qty_end)))
@@ -563,10 +562,7 @@ class TaxCalculator:
             if token in esclusi:
                 continue
             tdf = df[df['Token'] == token].sort_values('Date (UTC+1:00)').copy()
-            tdf['_delta'] = tdf.apply(
-                lambda r: r['Amount'] if str(r['Type']).lower() == 'buy' else -r['Amount'],
-                axis=1,
-            )
+            tdf['_delta'] = signed_amounts(tdf)
             tdf['_cum'] = tdf['_delta'].cumsum()
 
             qty_start = max(tdf.loc[tdf['Date (UTC+1:00)'] < year_start, '_delta'].sum(), 0.0)

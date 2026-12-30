@@ -83,6 +83,7 @@ jobs:
           --paths src
           --collect-all matplotlib
           --collect-all docx
+          --collect-all tzdata
           --hidden-import PyQt6.QtPrintSupport
           --hidden-import lxml._elementpath
           --add-data "version.txt;."

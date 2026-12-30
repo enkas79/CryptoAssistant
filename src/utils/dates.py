@@ -12,18 +12,18 @@ def parse_dates_safe(series: pd.Series) -> pd.Series:
     (YYYY-MM-DD, usato da Nexo e dagli export generici) sia formati
     ambigui con giorno/mese invertibili (es. DD/MM/YYYY).
 
-    Applicare 'dayfirst=True' direttamente a date ISO le corrompe: pandas
-    può scambiare giorno e mese (o restituire NaT) quando il giorno è <= 12,
-    perché l'anno a 4 cifre in prima posizione non basta a disambiguare la
-    posizione di giorno/mese per il parser interno. Si prova quindi prima
-    un parsing "naturale" (corretto per l'ISO, che non è mai ambiguo);
-    solo i valori rimasti NaT vengono ritentati con dayfirst=True, per non
-    perdere il supporto a formati DD/MM/YYYY da altre fonti.
+    'dayfirst=True' corrompe le date ISO, mentre il parsing predefinito legge
+    05/03/2025 come 3 maggio: si sceglie quindi riga per riga, in base alla
+    presenza dell'anno in prima posizione. Le date ambigue senza anno iniziale
+    sono lette all'italiana: un export americano MM/DD/YYYY viene frainteso.
     """
-    parsed = pd.to_datetime(series, errors='coerce')
-    if parsed.isna().any():
-        mask = parsed.isna() & series.notna()
-        if mask.any():
-            fallback = pd.to_datetime(series[mask], dayfirst=True, errors='coerce')
-            parsed.loc[mask] = fallback
+    if pd.api.types.is_datetime64_dtype(series):
+        return series
+    anno_prima = series.astype(str).str.match(r'\s*\d{4}\D')
+    parsed = pd.Series(pd.NaT, index=series.index, dtype='datetime64[ns]')
+    for mask, dayfirst in ((anno_prima, False), (~anno_prima, True)):
+        # utc=True: le date con fuso esplicito restano confrontabili con le altre.
+        parsed[mask] = pd.to_datetime(
+            series[mask], format='mixed', dayfirst=dayfirst, errors='coerce', utc=True
+        ).dt.tz_localize(None)
     return parsed

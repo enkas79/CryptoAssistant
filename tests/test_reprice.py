@@ -91,3 +91,12 @@ def test_annullamento_interrompe_subito_e_segna_annullato():
     assert report["aggiornate"] == 0
     assert out.loc[0, "Price"] == pytest.approx(0.0)
 
+
+def test_prezzo_ricalcolato_e_in_eur_e_la_fee_resta_in_usd():
+    df = _df([["2025-06-01", "CRO", "buy", 100.0, 0.0, 2.0, "USD"]])
+    df['Date (UTC+1:00)'] = pd.to_datetime(df['Date (UTC+1:00)'])
+
+    out, _ = rivaluta_transazioni(df, _prezzi_finti({("CRO", "2025-06-01"): 1.0}))
+
+    assert out.loc[0, "Original Currency"] == "EUR"
+    assert out.loc[0, "Fee Currency"] == "USD"
