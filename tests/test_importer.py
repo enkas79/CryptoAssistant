@@ -129,3 +129,21 @@ def test_parse_money_notazione_scientifica_e_piccoli_decimali(tmp_path):
     dfs = CSVImporter.import_from_csv([str(csv_file)])
     assert len(dfs) == 1
     assert dfs[0].loc[0, "Amount"] == pytest.approx(0.00000511)
+
+
+def test_import_preserva_fee_currency_e_wallet(tmp_path):
+    from utils.calculations import _fee_rate
+
+    csv_file = tmp_path / "MyTonWallet_with_transaction_history.csv"
+    csv_file.write_text(
+        "Date (UTC+1:00),Token,Type,Price (USD),Amount,Fee,Fee Currency,Notes\n"
+        "2026-09-05 22:15:00,TRX,sell,0.3546,1847.85,0.8,EUR,Venduto su Bitvavo\n",
+        encoding="utf-8",
+    )
+    dfs = CSVImporter.import_from_csv([str(csv_file)])
+    assert len(dfs) == 1
+    row = dfs[0].iloc[0]
+    assert row["Fee Currency"] == "EUR"
+    assert row["Wallet"] == "MyTonWallet"
+    assert _fee_rate(row, "EUR", 0.90) == pytest.approx(1.0)
+    assert _fee_rate(row, "USD", 0.90) == pytest.approx(1.0 / 0.90)

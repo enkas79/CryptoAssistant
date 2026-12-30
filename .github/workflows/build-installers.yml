@@ -20,11 +20,51 @@ jobs:
       version: ${{ steps.read.outputs.version }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - id: read
-        run: echo "version=$(tr -d '[:space:]' < version.txt)" >> "$GITHUB_OUTPUT"
+        run: |
+          VER="$(tr -d '[:space:]' < version.txt)"
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          python3 - "$VER" "${{ github.event_name }}" <<'EOF'
+          import re, subprocess, sys
+          ver_str, event_name = sys.argv[1], sys.argv[2]
+          if not re.fullmatch(r"\d+\.\d+\.\d+", ver_str):
+              sys.exit(f"Formato versione non valido in version.txt: {ver_str!r} (atteso X.Y.Z)")
+          if event_name != "push":
+              sys.exit(0)
+          ver = tuple(map(int, ver_str.split(".")))
+          tags = subprocess.check_output(["git", "tag", "--list", "v*.*.*"], text=True).splitlines()
+          parsed = []
+          for t in tags:
+              m = re.fullmatch(r"v(\d+)\.(\d+)\.(\d+)", t.strip())
+              if m:
+                  parsed.append(tuple(map(int, m.groups())))
+          if parsed:
+              latest = max(parsed)
+              if ver <= latest:
+                  latest_s = ".".join(map(str, latest))
+                  sys.exit(f"Errore: version.txt ({ver_str}) deve essere maggiore dell'ultimo tag v{latest_s}")
+          EOF
+
+  test:
+    needs: version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: |
+          python -m pip install --upgrade pip
+          python -m pip install pandas requests fpdf2 python-docx pytest ruff
+      - name: Ruff check (errori di correttezza)
+        run: ruff check --select=E9,F63,F7,F82 src tests
+      - name: Pytest (suite core)
+        run: pytest -q --ignore=tests/test_cmc_historical.py --ignore=tests/test_updater.py
 
   build-windows:
-    needs: version
+    needs: [version, test]
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -53,10 +93,19 @@ jobs:
           echo "C:\Program Files (x86)\NSIS" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
       - name: Build installer
         run: makensis /DVERSION=${{ needs.version.outputs.version }} packaging\windows\installer.nsi
+      - name: Generate SHA-256 checksum
+        shell: pwsh
+        run: |
+          $ver = "${{ needs.version.outputs.version }}"
+          $file = "packaging/windows/CryptoAssistant-Setup-$ver.exe"
+          $hash = (Get-FileHash -Path $file -Algorithm SHA256).Hash.ToLower()
+          "$hash  CryptoAssistant-Setup-$ver.exe" | Out-File -FilePath "$file.sha256" -Encoding ascii
       - uses: actions/upload-artifact@v4
         with:
           name: windows-installer
-          path: packaging/windows/CryptoAssistant-Setup-${{ needs.version.outputs.version }}.exe
+          path: |
+            packaging/windows/CryptoAssistant-Setup-${{ needs.version.outputs.version }}.exe
+            packaging/windows/CryptoAssistant-Setup-${{ needs.version.outputs.version }}.exe.sha256
 
   release:
     needs: [version, build-windows]

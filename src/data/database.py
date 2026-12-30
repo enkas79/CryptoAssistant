@@ -107,6 +107,10 @@ class TransactionDatabase:
             df['Original Currency'] = 'EUR'
         else:
             df['Original Currency'] = df['Original Currency'].fillna('EUR').astype(str).str.strip().str.upper()
+        if 'Fee Currency' in df.columns:
+            df['Fee Currency'] = df['Fee Currency'].fillna('').astype(str).str.strip().str.upper()
+        if 'Wallet' in df.columns:
+            df['Wallet'] = df['Wallet'].fillna('').astype(str).str.strip()
         if 'Notes' not in df.columns:
             df['Notes'] = ""
         
@@ -160,7 +164,7 @@ class TransactionDatabase:
 
         # Combine and remove duplicates with fresh unique indices
         combined = pd.concat([self.df, new_df], ignore_index=True).drop_duplicates(
-            subset=['Date (UTC+1:00)', 'Token', 'Type', 'Amount', 'Notes'],
+            subset=['Date (UTC+1:00)', 'Token', 'Type', 'Amount', 'Price', 'Notes'],
             keep='first'
         )
         
@@ -220,3 +224,30 @@ class TransactionDatabase:
         if self.df is not None:
             return self.df[self.df['Token'] == token]
         return pd.DataFrame()
+
+    def validate_integrity(self) -> list:
+        """Controlla anomalie nei dati importati (saldi negativi, buy/sell stesso timestamp)."""
+        if self.df is None or self.df.empty:
+            return []
+
+        warnings = []
+        df = self.df.copy()
+        df['Date (UTC+1:00)'] = parse_dates_safe(df['Date (UTC+1:00)'])
+
+        for token in sorted(df['Token'].astype(str).unique()):
+            tdf = df[df['Token'] == token]
+            delta = tdf.apply(
+                lambda r: float(r['Amount']) if str(r['Type']).lower() == 'buy' else -float(r['Amount']),
+                axis=1,
+            )
+            saldo = float(delta.sum())
+            if saldo < -1e-9:
+                warnings.append(f"Saldo finale negativo per {token}: {saldo:.8f}.")
+
+            for dt, grp in tdf.dropna(subset=['Date (UTC+1:00)']).groupby('Date (UTC+1:00)'):
+                tipi = set(grp['Type'].astype(str).str.lower())
+                if 'buy' in tipi and 'sell' in tipi:
+                    warnings.append(
+                        f"Buy e sell allo stesso timestamp per {token} ({dt.strftime('%d/%m/%Y %H:%M:%S')})."
+                    )
+        return warnings

@@ -74,3 +74,19 @@ def test_add_transactions_deduplica_e_mantiene_indici_univoci_per_delete(tmp_pat
     removed = db.delete_transactions([df.index[0]])
     assert removed == 1
     assert len(db.get_dataframe()) == 2
+
+
+def test_deduplica_include_price_e_validate_integrity(tmp_path):
+    db_path = tmp_path / "db2.csv"
+    db = TransactionDatabase(str(db_path))
+
+    rows = pd.DataFrame([
+        ["2025-04-06 21:45:00", "GRAM", "buy", 10.0, 3.00, 0.0, "", "USD"],
+        ["2025-04-06 21:45:00", "GRAM", "buy", 10.0, 3.10, 0.0, "", "USD"],
+        ["2025-04-06 21:45:00", "GRAM", "sell", 25.0, 3.20, 0.0, "", "USD"],
+    ], columns=TransactionDatabase.DEFAULT_COLUMNS)
+    assert db.add_transactions(rows) == 3
+
+    anomalie = db.validate_integrity()
+    assert any("Saldo finale negativo per GRAM" in a for a in anomalie)
+    assert any("stesso timestamp per GRAM" in a for a in anomalie)

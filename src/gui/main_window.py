@@ -1017,7 +1017,13 @@ class TradingTerminalWindow(QMainWindow):
                 self.database.save()
                 self.aggiorna_menu_token()
                 self.avvia_download_storico()
-                QMessageBox.information(self, "Import", f"\u2705 Importazione completata! (+{rows_added})")
+                msg = f"\u2705 Importazione completata! (+{rows_added})"
+                anomalie = self.database.validate_integrity()
+                if anomalie:
+                    preview = "\n".join(f"- {a}" for a in anomalie[:6])
+                    extra = f"\n...e altre {len(anomalie) - 6}." if len(anomalie) > 6 else ""
+                    msg += f"\n\nAnomalie rilevate:\n{preview}{extra}"
+                QMessageBox.information(self, "Import", msg)
             else:
                 QMessageBox.information(self, "Import", "Nessun nuovo dato aggiunto.")
         else:
@@ -1186,6 +1192,13 @@ class TradingTerminalWindow(QMainWindow):
                     else soglia_eur / self.tasso_cambio_live if self.tasso_cambio_live else soglia_eur
                 )
 
+            # Calculate portfolio allocation: totale reale sempre comprensivo di tutti
+            # gli asset; dust_threshold nasconde solo le fette minori dal grafico.
+            values_tutti, _, _, invested_tutti, _ = calculate_portfolio_allocation(
+                df_fino_a_fine, self.prezzi_live, self.tasso_cambio_live, self.valuta,
+                dust_threshold=0.0, rate_for_date=self.get_historical_rate
+            )
+
             values, labels, colors, invested, quantities = calculate_portfolio_allocation(
                 df_fino_a_fine, self.prezzi_live, self.tasso_cambio_live, self.valuta,
                 dust_threshold=dust_threshold, rate_for_date=self.get_historical_rate
@@ -1200,8 +1213,8 @@ class TradingTerminalWindow(QMainWindow):
                 invested = [invested[i] for i in order]
                 quantities = [quantities[i] for i in order]
 
-            tot_investito = sum(invested)
-            tot_valore = sum(values)
+            tot_investito = sum(invested_tutti)
+            tot_valore = sum(values_tutti)
 
             self.label_total_netto.setText(f"{tot_valore:,.2f} {simb}")
             self.dati_correnti['investito'] = tot_investito
@@ -1350,6 +1363,10 @@ class TradingTerminalWindow(QMainWindow):
             prezzo_mkt = self.prezzi_live.get(selection, 0) * mult_live
             self.label_live_price.setText(f"{prezzo_mkt:,.4f} {simb}")
             self.label_pmc.setText(f"PMC: {pmc:,.4f} {simb}")
+            self.label_pmc.setToolTip(
+                "PMC finanziario (include commissioni e acquisti a costo 0). "
+                "Il calcolo fiscale esclude le commissioni (art. 68 c. 9-bis TUIR)."
+            )
             self.label_qta_visibile.setText(f"Quantit\u00e0: {qta_tot:,.6f}")
             valore_oggi = qta_tot * prezzo_mkt
             self.label_total_netto.setText(f"{valore_oggi:,.2f} {simb}")

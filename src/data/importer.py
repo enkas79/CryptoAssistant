@@ -392,6 +392,9 @@ class CSVImporter:
         if col_price and 'USD' in col_price.upper():
             detected_currency = 'USD'
 
+        col_fee_currency = cls.detect_column(df.columns, ["FEE CURRENCY", "FEE_CURRENCY", "VALUTA FEE"])
+        raw_fee_currency = df[col_fee_currency] if col_fee_currency else None
+
         df = df.rename(columns=rename_dict).copy()
 
         if 'Token' not in df.columns:
@@ -404,6 +407,17 @@ class CSVImporter:
             df['Notes'] = ""
 
         df['Original Currency'] = detected_currency
+        if raw_fee_currency is not None:
+            df['Fee Currency'] = (
+                raw_fee_currency.fillna("").astype(str).str.strip().str.upper()
+                .replace("", detected_currency)
+            )
+        else:
+            df['Fee Currency'] = detected_currency
+
+        base_name = os.path.splitext(os.path.basename(file_path))[0]
+        wallet_name = re.sub(r'_with_transaction_history$', '', base_name, flags=re.IGNORECASE).strip()
+        df['Wallet'] = wallet_name
 
         for col in ['Amount', 'Price', 'Fee']:
             if col in df.columns:
@@ -425,7 +439,7 @@ class CSVImporter:
             if col not in df.columns:
                 df[col] = "" if col == 'Notes' else 0
 
-        return df[cls.FINAL_COLUMNS]
+        return df[cls.FINAL_COLUMNS + ['Fee Currency', 'Wallet']]
 
     @classmethod
     def _read_csv_flexible(cls, file_path: str) -> Optional[pd.DataFrame]:

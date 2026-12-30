@@ -40,6 +40,27 @@ def _tx_rate(
     return 1.0
 
 
+def _fee_rate(
+    row,
+    currency: str,
+    exchange_rate: float,
+    rate_for_date: Optional[Callable] = None,
+) -> float:
+    """Fattore di conversione dalla valuta della fee (`Fee Currency`) a `currency`."""
+    fee_curr = str(row.get('Fee Currency', '') or '').strip().upper()
+    if not fee_curr:
+        return _tx_rate(row, currency, exchange_rate, rate_for_date)
+    target_curr = str(currency).upper()
+    if fee_curr == target_curr:
+        return 1.0
+    usd_to_eur = _rate_for_row(row, exchange_rate, rate_for_date)
+    if target_curr == "EUR" and fee_curr == "USD":
+        return usd_to_eur
+    if target_curr == "USD" and fee_curr == "EUR":
+        return (1.0 / usd_to_eur) if usd_to_eur > 0 else 1.0
+    return _tx_rate(row, currency, exchange_rate, rate_for_date)
+
+
 def _cost_basis_and_quantity(
     df_token: pd.DataFrame,
     exchange_rate: float,
@@ -82,7 +103,8 @@ def _cost_basis_and_quantity(
         if tx_type == 'buy':
             price = row['Price']
             rate = _tx_rate(row, currency, exchange_rate, rate_for_date)
-            cost_row = (amount * price * rate) + (row['Fee'] * rate)
+            f_rate = _fee_rate(row, currency, exchange_rate, rate_for_date)
+            cost_row = (amount * price * rate) + (row['Fee'] * f_rate)
             quantity += amount
             cost_basis += cost_row
         elif tx_type == 'sell':
@@ -143,15 +165,16 @@ def calculate_cmc_style_stats(
         price = row['Price']
         tx_type = str(row['Type']).lower()
         rate = _tx_rate(row, currency, exchange_rate, rate_for_date)
+        f_rate = _fee_rate(row, currency, exchange_rate, rate_for_date)
 
         if tx_type == 'buy':
-            cost_basis += (amount * price * rate) + (row['Fee'] * rate)
+            cost_basis += (amount * price * rate) + (row['Fee'] * f_rate)
             total_buy_amount += amount
         elif tx_type == 'sell':
             total_sell_amount += amount
             if price > 0:
                 proceeds += amount * price * rate
-                sell_fees += row['Fee'] * rate
+                sell_fees += row['Fee'] * f_rate
                 priced_sell_amount += amount
 
     avg_buy_price = (cost_basis / total_buy_amount) if total_buy_amount > 0 else 0.0
@@ -374,8 +397,9 @@ def calculate_invested_over_time(
     def row_flow(row) -> float:
         price = row['Price']
         rate = _tx_rate(row, currency, exchange_rate, rate_for_date)
+        f_rate = _fee_rate(row, currency, exchange_rate, rate_for_date)
         gross = row['Amount'] * price * rate
-        fee = row['Fee'] * rate
+        fee = row['Fee'] * f_rate
         return (gross + fee) if str(row['Type']).lower() == 'buy' else -(gross - fee)
 
     flows = df.apply(row_flow, axis=1)

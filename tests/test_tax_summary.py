@@ -66,3 +66,25 @@ def test_vendita_superiore_ai_lotti_aggiunge_nota_avviso():
 
     assert any("storico incompleto" in n for n in result.notes)
 
+
+def test_ticker_aliases_unifica_gram_e_ton():
+    df = _df([
+        ["2024-01-10", "GRAM", "buy", 100.0, 2.0, 0.0, "EUR"],
+        ["2025-06-10", "TON", "sell", 50.0, 5.0, 0.0, "EUR"],
+    ])
+    calc = TaxCalculator(country_code="IT", ticker_aliases={"GRAM": "TON"})
+
+    res = calc.calculate_taxes(df, 2025)
+    bounds = calc.holdings_bounds(df, 2025)
+
+    assert bounds == [("TON", 100.0, 50.0)]
+    assert res.capital_gain == pytest.approx(150.0)
+
+
+def test_prices_end_guidano_soglia_rw():
+    df = _df([["2025-01-10", "BTC", "buy", 1.0, 10000.0, 0.0, "EUR"]])
+    calc = TaxCalculator(country_code="IT")
+
+    assert calc.calculate_taxes(df, 2025).declaration_required is False
+    assert calc.calculate_taxes(df, 2025, prices_end={"BTC": 20000.0}).declaration_required is True
+

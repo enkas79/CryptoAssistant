@@ -59,6 +59,7 @@ class TaxCalculator:
         historical_rates: Optional[Dict[str, float]] = None,
         live_rate: float = 0.92,
         cost_basis_method: Optional[str] = None,
+        ticker_aliases: Optional[Dict[str, str]] = None,
     ):
         """
         Initialize the tax calculator for a specific country.
@@ -74,6 +75,8 @@ class TaxCalculator:
                 ponderata statica). Se indicato sovrascrive il metodo previsto
                 dalla regola nazionale (per l'Italia il default e' LIFO, ma
                 molti CAF usano il PMC).
+            ticker_aliases (Optional[Dict[str, str]]): Mappa opzionale di alias
+                per unificare ticker migrati/sinonimi (es. {"GRAM": "TON"}).
         """
         self.rules_manager = TaxRulesManager()
         self.rule: TaxRule = self.rules_manager.get_rule(country_code)
@@ -83,9 +86,20 @@ class TaxCalculator:
 
         self.historical_rates: Dict[str, float] = historical_rates or {}
         self.live_rate: float = live_rate
+        self.ticker_aliases: Dict[str, str] = {
+            str(k).strip().upper(): str(v).strip().upper()
+            for k, v in (ticker_aliases or {}).items()
+        }
         self._method_override: Optional[str] = None
         if cost_basis_method:
             self.set_cost_basis_method(cost_basis_method)
+
+    def _apply_aliases(self, df: pd.DataFrame) -> pd.DataFrame:
+        if not self.ticker_aliases or 'Token' not in df.columns:
+            return df
+        df = df.copy()
+        df['Token'] = df['Token'].astype(str).str.strip().str.upper().replace(self.ticker_aliases)
+        return df
 
     def set_country(self, country_code: str) -> None:
         """
@@ -177,7 +191,8 @@ class TaxCalculator:
     def calculate_taxes(
         self,
         df: pd.DataFrame,
-        year: Optional[int] = None
+        year: Optional[int] = None,
+        prices_end: Optional[Dict[str, float]] = None,
     ) -> TaxCalculationResult:
         """
         Calculate taxes for a DataFrame of transactions.
@@ -186,6 +201,8 @@ class TaxCalculator:
             df (pd.DataFrame): DataFrame with transactions (must have columns:
                 'Date (UTC+1:00)', 'Token', 'Type', 'Amount', 'Price', 'Fee').
             year (Optional[int]): Year for which to calculate taxes. If None, uses current year.
+            prices_end (Optional[Dict[str, float]]): Quotazioni EUR di fine anno per
+                valutare la soglia RW con prezzi di mercato invece dell'ultima transazione.
         
         Returns:
             TaxCalculationResult: Result of tax calculation.
@@ -193,7 +210,7 @@ class TaxCalculator:
         if year is None:
             year = datetime.now().year
 
-        df = df.copy()
+        df = self._apply_aliases(df.copy())
         df['Date (UTC+1:00)'] = pd.to_datetime(df['Date (UTC+1:00)'], errors='coerce')
 
         # Il costo di carico FIFO richiede l'intero storico fino a fine anno:
@@ -271,7 +288,7 @@ class TaxCalculator:
 
         # Check if declaration is required (for Italy: portfolio > EUR 15.000);
         # richiede lo storico completo, non solo le transazioni dell'anno.
-        portfolio_value = self._calculate_portfolio_value(df_storico, year)
+        portfolio_value = self._calculate_portfolio_value(df_storico, year, prices_end=prices_end)
         declaration_required = bool(portfolio_value > self.rule.declaration_threshold)
         
         # Prepare notes
@@ -487,7 +504,7 @@ class TaxCalculator:
         qtà al 31 dicembre). Serve a sapere quali quotazioni storiche recuperare.
         Esclude i token già azzerati prima dell'anno e mai più movimentati.
         """
-        df = df.copy()
+        df = self._apply_aliases(df.copy())
         df['Date (UTC+1:00)'] = pd.to_datetime(df['Date (UTC+1:00)'], errors='coerce')
         df = df.dropna(subset=['Date (UTC+1:00)'])
         df = df[df['Date (UTC+1:00)'].dt.year <= year]
@@ -531,7 +548,7 @@ class TaxCalculator:
             Una riga per ogni token detenuto (anche solo in parte dell'anno),
             esclusi quelli in `token_esclusi`.
         """
-        df = df.copy()
+        df = self._apply_aliases(df.copy())
         df['Date (UTC+1:00)'] = pd.to_datetime(df['Date (UTC+1:00)'], errors='coerce')
         df = df.dropna(subset=['Date (UTC+1:00)'])
         df = self._normalize_to_eur(df[df['Date (UTC+1:00)'].dt.year <= year].copy())
@@ -620,20 +637,21 @@ class TaxCalculator:
             ))
         return rows
 
-    def _calculate_portfolio_value(self, df: pd.DataFrame, year: int) -> float:
+    def _calculate_portfolio_value(
+        self,
+        df: pd.DataFrame,
+        year: int,
+        prices_end: Optional[Dict[str, float]] = None,
+    ) -> float:
         """
         Calculate the total portfolio value at the end of the year.
-        
-        Args:
-            df (pd.DataFrame): DataFrame with transactions.
-            year (int): Year for which to calculate the portfolio.
-        
-        Returns:
-            float: Total portfolio value in EUR at the end of the year.
+        Se `prices_end` contiene una quotazione di fine anno (> 0) per un token,
+        la preferisce all'ultimo prezzo di transazione registrato.
         """
         df = df.copy()
         df['Date (UTC+1:00)'] = pd.to_datetime(df['Date (UTC+1:00)'], errors='coerce')
         df = df[df['Date (UTC+1:00)'].dt.year <= year]
+        prices_end = prices_end or {}
         
         portfolio_value = 0.0
         
@@ -646,16 +664,20 @@ class TaxCalculator:
             net_amount = buys['Amount'].sum() - sells['Amount'].sum()
             
             if net_amount > 0:
-                priced_anno = token_df[
-                    (token_df['Date (UTC+1:00)'].dt.year == year) & (token_df['Price'] > 0)
-                ]['Price']
-                priced_all = token_df[token_df['Price'] > 0]['Price']
-                if not priced_anno.empty:
-                    last_price = float(priced_anno.iloc[-1])
-                elif not priced_all.empty:
-                    last_price = float(priced_all.iloc[-1])
+                market_end = prices_end.get(token) or 0.0
+                if market_end > 0:
+                    last_price = float(market_end)
                 else:
-                    last_price = 0.0
+                    priced_anno = token_df[
+                        (token_df['Date (UTC+1:00)'].dt.year == year) & (token_df['Price'] > 0)
+                    ]['Price']
+                    priced_all = token_df[token_df['Price'] > 0]['Price']
+                    if not priced_anno.empty:
+                        last_price = float(priced_anno.iloc[-1])
+                    elif not priced_all.empty:
+                        last_price = float(priced_all.iloc[-1])
+                    else:
+                        last_price = 0.0
                 portfolio_value += net_amount * last_price
         
         return float(portfolio_value)
@@ -687,7 +709,7 @@ class TaxCalculator:
         if year is None:
             year = datetime.now().year
 
-        result = self.calculate_taxes(df, year)
+        result = self.calculate_taxes(df, year, prices_end=prices_end)
         rate, threshold = self._effective_rate_and_threshold(year)
 
         quadro_rw: List[Dict] = []
