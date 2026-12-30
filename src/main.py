@@ -75,12 +75,13 @@ def main():
         # Initialize database (i dati vengono salvati nella cartella utente scrivibile)
         db_file = get_user_data_dir() / config.get("data_file", "transactions.csv")
         database = TransactionDatabase(str(db_file))
-    except OSError as e:
+    except (OSError, ValueError) as e:
         QMessageBox.critical(
             None,
             "Errore di configurazione",
             f"Impossibile leggere o salvare i dati dell'applicazione:\n\n{e}\n\n"
-            "Verifica di avere i permessi di scrittura nella cartella utente."
+            "Il file non è stato modificato. Verifica i permessi della cartella utente "
+            "oppure ripristina o sposta il file indicato, poi riavvia."
         )
         sys.exit(1)
     

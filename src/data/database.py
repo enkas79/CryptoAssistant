@@ -68,11 +68,10 @@ class TransactionDatabase:
         """Load existing database from CSV file."""
         if os.path.exists(self.db_file):
             try:
-                df = pd.read_csv(self.db_file)
-                return self._clean_dataframe(df)
+                return self._clean_dataframe(pd.read_csv(self.db_file))
             except Exception as e:
-                print(f"Errore caricamento database: {e}")
-                return None
+                # Non ripartire da vuoto: il salvataggio successivo sovrascriverebbe il file.
+                raise ValueError(f"Database illeggibile: {self.db_file}\n{e}") from e
         return None
     
     def _clean_dataframe(self, df: pd.DataFrame) -> pd.DataFrame:
@@ -137,7 +136,9 @@ class TransactionDatabase:
         """Save the current DataFrame to CSV."""
         if self.df is not None:
             try:
-                self.df.to_csv(self.db_file, index=False)
+                tmp = f"{self.db_file}.tmp"
+                self.df.to_csv(tmp, index=False)
+                os.replace(tmp, self.db_file)
                 return True
             except Exception as e:
                 print(f"Errore salvataggio database: {e}")

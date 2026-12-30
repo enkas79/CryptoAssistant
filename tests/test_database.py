@@ -90,3 +90,13 @@ def test_deduplica_include_price_e_validate_integrity(tmp_path):
     anomalie = db.validate_integrity()
     assert any("Saldo finale negativo per GRAM" in a for a in anomalie)
     assert any("stesso timestamp per GRAM" in a for a in anomalie)
+
+
+def test_database_illeggibile_non_riparte_vuoto(tmp_path):
+    db_path = tmp_path / "db.csv"
+    contenuto = 'Date (UTC+1:00),Token,Type,Amount,Price\n2025-01-01,"BTC,buy,1,1\n'
+    db_path.write_text(contenuto, encoding="utf-8")
+
+    with pytest.raises(ValueError, match="db.csv"):
+        TransactionDatabase(str(db_path))
+    assert db_path.read_text(encoding="utf-8") == contenuto

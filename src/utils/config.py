@@ -44,13 +44,16 @@ def load_config() -> dict:
         try:
             with open(config_path, "r") as f:
                 config.update(json.load(f))
-        except (OSError, json.JSONDecodeError):
-            pass
+        except ValueError as e:
+            # Non ripartire dai default: il salvataggio successivo cancellerebbe chiavi e valori RW.
+            raise ValueError(f"Configurazione illeggibile: {config_path}\n{e}") from e
     return config
 
 
 def save_config(config: dict) -> None:
     """Save configuration to the user data directory."""
     config_path = get_user_data_dir() / "config.json"
-    with open(config_path, "w") as f:
+    tmp = config_path.with_suffix(".json.tmp")
+    with open(tmp, "w") as f:
         json.dump(config, f, indent=4)
+    os.replace(tmp, config_path)

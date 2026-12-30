@@ -107,12 +107,18 @@ def rivaluta_transazioni(
         if progress_cb:
             progress_cb(i + 1, len(coppie))
 
+    if prezzi and 'Fee Currency' not in out.columns:
+        out['Fee Currency'] = ''
     aggiornate = 0
     for idx in target:
         tok = str(out.at[idx, 'Token']).upper()
         giorno_str = pd.Timestamp(out.at[idx, 'Date (UTC+1:00)']).strftime("%Y-%m-%d")
         if (tok, giorno_str) in prezzi:
             out.at[idx, 'Price'] = prezzi[(tok, giorno_str)]
+            # Il nuovo prezzo e' in EUR; la fee resta nella valuta che aveva.
+            if not out.at[idx, 'Fee Currency']:
+                out.at[idx, 'Fee Currency'] = out.at[idx, 'Original Currency']
+            out.at[idx, 'Original Currency'] = 'EUR'
             aggiornate += 1
 
     return out, {"aggiornate": aggiornate, "non_trovate": non_trovate, "annullato": False}

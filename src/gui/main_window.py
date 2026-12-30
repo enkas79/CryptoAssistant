@@ -929,7 +929,7 @@ class TradingTerminalWindow(QMainWindow):
             if report.get("annullato"):
                 return
             self.database.df = df_out
-            self.database.save()
+            self._salva_o_avvisa()
             self.df_master = self.database.get_dataframe()
             self.aggiorna_vista()
             msg = f"Righe aggiornate: {report['aggiornate']}."
@@ -1014,7 +1014,7 @@ class TradingTerminalWindow(QMainWindow):
             self.df_master = self.database.get_dataframe()
 
             if rows_added > 0:
-                self.database.save()
+                self._salva_o_avvisa()
                 self.aggiorna_menu_token()
                 self.avvia_download_storico()
                 msg = f"\u2705 Importazione completata! (+{rows_added})"
@@ -1638,7 +1638,7 @@ class TradingTerminalWindow(QMainWindow):
 
         rimosse = self.database.delete_transactions(indici_db)
         if rimosse:
-            self.database.save()
+            self._salva_o_avvisa()
             self.df_master = self.database.get_dataframe()
             self.aggiorna_menu_token()
             self.aggiorna_vista()
@@ -1749,9 +1749,18 @@ class TradingTerminalWindow(QMainWindow):
         else:
             QMessageBox.critical(self, "Errore PDF", "Errore generazione report.")
 
+    def _salva_o_avvisa(self) -> bool:
+        """Salva il database; se fallisce avvisa che le modifiche sono solo in memoria."""
+        if self.database.save():
+            return True
+        QMessageBox.warning(
+            self, "Errore",
+            "Errore salvataggio database: le modifiche andranno perse alla chiusura.\n"
+            "Libera il file (antivirus, Excel, cloud) e premi «Salva»."
+        )
+        return False
+
     def salva_database(self):
         """Save the database to CSV."""
-        if self.database.save():
+        if self._salva_o_avvisa():
             QMessageBox.information(self, "OK", "Database salvato correttamente!")
-        else:
-            QMessageBox.warning(self, "Errore", "Errore salvataggio database.")
