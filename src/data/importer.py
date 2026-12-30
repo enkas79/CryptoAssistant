@@ -394,6 +394,10 @@ class CSVImporter:
 
         col_fee_currency = cls.detect_column(df.columns, ["FEE CURRENCY", "FEE_CURRENCY", "VALUTA FEE"])
         raw_fee_currency = df[col_fee_currency] if col_fee_currency else None
+        col_orig_currency = cls.detect_column(df.columns, ["ORIGINAL CURRENCY", "VALUTA ORIGINALE"])
+        raw_orig_currency = df[col_orig_currency] if col_orig_currency else None
+        col_wallet = cls.detect_column(df.columns, ["WALLET", "EXCHANGE", "PIATTAFORMA"])
+        raw_wallet = df[col_wallet] if col_wallet else None
 
         df = df.rename(columns=rename_dict).copy()
 
@@ -406,7 +410,14 @@ class CSVImporter:
         if 'Notes' not in df.columns:
             df['Notes'] = ""
 
-        df['Original Currency'] = detected_currency
+        if raw_orig_currency is not None:
+            df['Original Currency'] = (
+                raw_orig_currency.fillna("").astype(str).str.strip().str.upper()
+                .replace("", detected_currency)
+            )
+        else:
+            df['Original Currency'] = detected_currency
+
         if raw_fee_currency is not None:
             df['Fee Currency'] = (
                 raw_fee_currency.fillna("").astype(str).str.strip().str.upper()
@@ -415,9 +426,11 @@ class CSVImporter:
         else:
             df['Fee Currency'] = detected_currency
 
-        base_name = os.path.splitext(os.path.basename(file_path))[0]
-        wallet_name = re.sub(r'_with_transaction_history$', '', base_name, flags=re.IGNORECASE).strip()
-        df['Wallet'] = wallet_name
+        if raw_wallet is not None:
+            df['Wallet'] = raw_wallet.fillna("").astype(str).str.strip()
+        else:
+            base_name = os.path.splitext(os.path.basename(file_path))[0]
+            df['Wallet'] = re.sub(r'_with_transaction_history$', '', base_name, flags=re.IGNORECASE).strip()
 
         for col in ['Amount', 'Price', 'Fee']:
             if col in df.columns:
