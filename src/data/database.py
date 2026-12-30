@@ -7,7 +7,8 @@ import os
 import pandas as pd
 from datetime import datetime
 from typing import Optional
-from .models import Transaction, CurrentData
+from .importer import CSVImporter
+from utils.calculations import signed_amounts
 from utils.dates import parse_dates_safe
 
 
@@ -51,7 +52,7 @@ class TransactionDatabase:
     
     DEFAULT_COLUMNS = [
         'Date (UTC+1:00)', 'Token', 'Type', 'Amount', 
-        'Price', 'Fee', 'Notes', 'Original Currency'
+        'Price', 'Fee', 'Notes', 'Original Currency', 'Source ID'
     ]
     
     def __init__(self, db_file: str = "data_history.csv"):
@@ -107,9 +108,11 @@ class TransactionDatabase:
         else:
             df['Original Currency'] = df['Original Currency'].fillna('EUR').astype(str).str.strip().str.upper()
         if 'Fee Currency' in df.columns:
-            df['Fee Currency'] = df['Fee Currency'].fillna('').astype(str).str.strip().str.upper()
+            df['Fee Currency'] = df['Fee Currency'].astype(object).fillna('').astype(str).str.strip().str.upper()
         if 'Wallet' in df.columns:
-            df['Wallet'] = df['Wallet'].fillna('').astype(str).str.strip()
+            df['Wallet'] = df['Wallet'].astype(object).fillna('').astype(str).str.strip()
+        if 'Swap ID' in df.columns:
+            df['Swap ID'] = df['Swap ID'].astype(object).fillna('').astype(str)
         if 'Notes' not in df.columns:
             df['Notes'] = ""
         
@@ -132,6 +135,18 @@ class TransactionDatabase:
         df['Notes'] = df.apply(auto_tag_zero_cost, axis=1)
         return df.reset_index(drop=True)
     
+    @property
+    def is_legacy(self) -> bool:
+        """True se i dati precedono 'Source ID': reimportare i CSV duplicherebbe tutto."""
+        return self.df is not None and not self.df.empty and 'Source ID' not in self.df.columns
+
+    def archive_and_clear(self) -> str:
+        """Rinomina il file dati e svuota il database; restituisce il nuovo percorso."""
+        archivio = f"{self.db_file}.{datetime.now():%Y%m%d-%H%M%S}.bak"
+        os.rename(self.db_file, archivio)
+        self.df = None
+        return archivio
+
     def save(self) -> bool:
         """Save the current DataFrame to CSV."""
         if self.df is not None:
@@ -155,22 +170,18 @@ class TransactionDatabase:
         Returns:
             int: Number of rows added.
         """
-        new_df = self._clean_dataframe(new_df)
+        if self.is_legacy:
+            raise ValueError("Database nel vecchio formato: archivialo prima di importare.")
 
-        if self.df is None:
-            self.df = new_df.sort_values(
-                by='Date (UTC+1:00)', ascending=False, kind='stable'
-            ).reset_index(drop=True)
-            return len(self.df)
-
-        # Combine and remove duplicates with fresh unique indices
-        combined = pd.concat([self.df, new_df], ignore_index=True).drop_duplicates(
-            subset=['Date (UTC+1:00)', 'Token', 'Type', 'Amount', 'Price', 'Notes'],
-            keep='first'
-        )
-        
-        rows_added = len(combined) - len(self.df)
-        self.df = combined
+        # 'Source ID' identifica la riga del CSV: resta valido anche dopo il
+        # ricalcolo dei prezzi e distingue due operazioni identiche.
+        new_df = self._clean_dataframe(new_df).drop_duplicates(subset='Source ID')
+        if self.df is not None and not self.df.empty:
+            new_df = new_df[~new_df['Source ID'].isin(self.df['Source ID'])]
+            self.df = pd.concat([self.df, new_df], ignore_index=True)
+        else:
+            self.df = new_df
+        rows_added = len(new_df)
         
         # Sort by date (newest first)
         if 'Date (UTC+1:00)' in self.df.columns:
@@ -227,7 +238,7 @@ class TransactionDatabase:
         return pd.DataFrame()
 
     def validate_integrity(self) -> list:
-        """Controlla anomalie nei dati importati (saldi negativi, buy/sell stesso timestamp)."""
+        """Controlla anomalie nei dati importati (righe non interpretate, storico mancante, saldi negativi)."""
         if self.df is None or self.df.empty:
             return []
 
@@ -235,15 +246,31 @@ class TransactionDatabase:
         df = self.df.copy()
         df['Date (UTC+1:00)'] = parse_dates_safe(df['Date (UTC+1:00)'])
 
+        ignoti = ~df['Type'].isin(['buy', 'sell', 'transfer_in', 'transfer_out'])
+        if ignoti.any():
+            warnings.append(f"{int(ignoti.sum())} righe con tipo non riconosciuto: escluse dai calcoli.")
+        senza_data = df['Date (UTC+1:00)'].isna()
+        if senza_data.any():
+            warnings.append(f"{int(senza_data.sum())} righe senza data valida: escluse dal calcolo fiscale.")
+        da_verificare = df['Notes'].str.contains(CSVImporter.VERIFY_TAG, regex=False)
+        if da_verificare.any():
+            warnings.append(
+                f"{int(da_verificare.sum())} righe marcate {CSVImporter.VERIFY_TAG} nelle note: "
+                "vendita o trasferimento? L'exchange usa una tipologia non prevista."
+            )
+
         for token in sorted(df['Token'].astype(str).unique()):
             tdf = df[df['Token'] == token]
-            delta = tdf.apply(
-                lambda r: float(r['Amount']) if str(r['Type']).lower() == 'buy' else -float(r['Amount']),
-                axis=1,
-            )
-            saldo = float(delta.sum())
+            saldo = float(signed_amounts(tdf).sum())
             if saldo < -1e-9:
                 warnings.append(f"Saldo finale negativo per {token}: {saldo:.8f}.")
+            per_tipo = tdf.groupby('Type')['Amount'].sum()
+            da_fuori = per_tipo.get('transfer_in', 0.0) - per_tipo.get('transfer_out', 0.0)
+            if da_fuori > 1e-9:
+                warnings.append(
+                    f"{token}: depositati {da_fuori:.8f} piu' di quanti prelevati. Importa anche "
+                    "il CSV del wallet di provenienza, altrimenti manca il costo d'acquisto."
+                )
 
             for dt, grp in tdf.dropna(subset=['Date (UTC+1:00)']).groupby('Date (UTC+1:00)'):
                 tipi = set(grp['Type'].astype(str).str.lower())

@@ -45,8 +45,8 @@ def test_import_crypto_com_conversioni_reward_e_prelievi_negativi(tmp_path):
     assert df.loc[3, "Token"] == "CRO"
     assert df.loc[3, "Price"] == pytest.approx(0.0)
 
-    # Riga 4: withdrawal con Native Amount negativo -> Price positivo (abs)
-    assert df.loc[4, "Token"] == "BTC" and df.loc[4, "Type"] == "sell"
+    # Riga 4: withdrawal -> trasferimento, non vendita; Price positivo (abs)
+    assert df.loc[4, "Token"] == "BTC" and df.loc[4, "Type"] == "transfer_out"
     assert df.loc[4, "Price"] == pytest.approx(60000.0)
 
 

@@ -71,6 +71,12 @@ python src/main.py
 - Clicca su **"Importa CSV"** e seleziona i tuoi file CSV (es. da Crypto.com, Nexo, YouHodler o formato generico).
 - L'applicazione riconosce automaticamente le colonne (Data, Token, Tipo, Quantità, Prezzo, Fee, Note) e salva il database in `transactions.csv` nella cartella dati utente.
 
+- Depositi e prelievi diventano `transfer_in`/`transfer_out`: non modificano quantità, costo o plusvalenze. Importa i CSV di **tutti** i tuoi wallet, altrimenti manca il costo d'acquisto.
+- Gli scambi tra cripto (dal 2023, Italia) trasferiscono il costo senza plusvalenza; quelli con token di moneta elettronica (USDC, USDT, EURC...) restano tassabili. I CSV generici non collegano i due lati di uno scambio, che resta una vendita più un acquisto.
+- Le righe con `[DA VERIFICARE]` nelle note hanno una tipologia che l'app non riconosce: controllale prima di usare i calcoli fiscali.
+- Le date senza anno iniziale sono lette come GG/MM/AAAA. Le valute fiat non vengono importate.
+- I dati salvati dalle versioni fino alla 1.0.46 vanno reimportati dai CSV originali: l'app li archivia in un file `.bak`.
+
 ### 3. Visualizza il portafoglio
 - Seleziona un **token** dal menu a tendina per vedere le transazioni, il PMC e il P/L stile CoinMarketCap.
 - Passa alla vista **"Generale"** per vedere l'allocazione del portafoglio (grafico a torta) o l'andamento del capitale investito.

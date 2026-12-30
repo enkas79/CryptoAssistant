@@ -3,10 +3,13 @@ CSV Importer Module for CryptoAssistant
 Handles importing transactions from various CSV formats (Binance, CoinMarketCap, Crypto.com, Nexo, ecc.).
 """
 
+import hashlib
 import os
 import re
 import pandas as pd
-from typing import List, Optional
+from typing import List, Optional, Tuple
+
+from utils.dates import parse_dates_safe
 
 
 class CSVImporter:
@@ -27,8 +30,30 @@ class CSVImporter:
 
     FINAL_COLUMNS = [
         'Date (UTC+1:00)', 'Token', 'Type', 'Amount',
-        'Price', 'Fee', 'Notes', 'Original Currency'
+        'Price', 'Fee', 'Notes', 'Original Currency', 'Source ID', 'Swap ID'
     ]
+
+    # Valute fiat (incluse le FiatX di Nexo): non sono cripto-attivita', quindi
+    # non vanno importate ne' considerate come lato di uno swap.
+    FIAT = {
+        'EUR', 'USD', 'GBP', 'CHF', 'AUD', 'CAD', 'JPY', 'SEK', 'NOK', 'DKK', 'PLN',
+        'CZK', 'HUF', 'RON', 'BGN', 'TRY', 'BRL', 'SGD', 'EURX', 'USDX', 'GBPX'
+    }
+
+    # Aggiunto alle note dei movimenti che l'exchange descrive con una tipologia
+    # non prevista: restano buy/sell in base al segno, ma vanno controllati.
+    VERIFY_TAG = "[DA VERIFICARE]"
+
+    # Parole del campo Tipo dei CSV generici, in ordine di precedenza.
+    TYPE_WORDS = (
+        ('transfer_in', {'deposit', 'deposito'}),
+        ('transfer_out', {'withdraw', 'withdrawal', 'prelievo'}),
+        ('sell', {'sell', 'sold', 'sale', 'vendita', 'vendi', 'venduto', 'out', 'outgoing',
+                  'send', 'sent', 'uscita'}),
+        ('buy', {'buy', 'bought', 'purchase', 'acquisto', 'acquista', 'acquistato', 'in',
+                 'incoming', 'receive', 'received', 'entrata', 'reward', 'staking', 'airdrop',
+                 'interest', 'earn', 'mining', 'cashback'}),
+    )
 
     # Firme (colonne obbligatorie) usate per riconoscere i formati noti
     CRYPTO_COM_SIGNATURE = {
@@ -53,8 +78,12 @@ class CSVImporter:
         return None
 
     @staticmethod
-    def _parse_money(value) -> float:
-        """Converte numeri o stringhe tipo '$1,264.09', '1.264,09 EUR', '5.11e-06' o '-' in float."""
+    def _parse_money(value, decimal_comma: bool = False) -> float:
+        """Converte numeri o stringhe tipo '$1,264.09', '1.264,09 EUR', '5.11e-06' o '-' in float.
+
+        Con `decimal_comma` i valori ambigui sono letti all'italiana:
+        '1,500' = 1.5 e '1.500' = 1500.
+        """
         if pd.isna(value):
             return 0.0
         if isinstance(value, (int, float)) and not isinstance(value, bool):
@@ -70,7 +99,11 @@ class CSVImporter:
         s = re.sub(r'[^0-9.,\-]', '', s)
         if not s or s == '-':
             return 0.0
-        if ',' in s and '.' in s:
+        if decimal_comma and s.count(',') == 1 and '.' not in s:
+            s = s.replace(',', '.')
+        elif decimal_comma and re.fullmatch(r'-?\d{1,3}(\.\d{3})+', s):
+            s = s.replace('.', '')
+        elif ',' in s and '.' in s:
             if s.rfind(',') > s.rfind('.'):
                 s = s.replace('.', '').replace(',', '.')
             else:
@@ -97,13 +130,61 @@ class CSVImporter:
     # l'intera plusvalenza si tassa alla vendita.
     REWARD_KEYWORDS = ('reward', 'cashback', 'interest', 'bonus', 'rebate', 'dividend')
 
+    # 'Transaction Kind' di Crypto.com: spostamenti tra wallet/prodotti dello
+    # stesso proprietario, e compravendite vere a riga singola.
+    CRYPTO_COM_TRANSFER = re.compile(
+        r'crypto_deposit|crypto_withdrawal|exchange_to_crypto_transfer|crypto_to_exchange_transfer'
+        r'|supercharger_(deposit|withdrawal)|crypto_earn_program_(created|withdrawn)'
+        r'|lockup_(lock|unlock|upgrade)|finance\.(lockup|dpos).*(lock|stak)'
+    )
+    CRYPTO_COM_TRADE = ('purchase', 'exchange', 'payment', 'sell', 'buy')
+
+    # 'Type' di Nexo che spostano fondi senza cederli. 'Loan Withdrawal',
+    # liquidazioni e rimborsi NON sono qui: vanno verificati.
+    NEXO_TRANSFER = re.compile(
+        r'(deposit|withdrawal|top up crypto|locking term deposit|unlocking term deposit'
+        r'|transfer (in|out|from|to)\b.*)'
+    )
+
+    @classmethod
+    def _tx(cls, row, date, token: str, tx_type: str, qty: float, usd: float, notes: str,
+            fee: float = 0.0, leg: str = '', swap_id: str = '') -> dict:
+        """Riga normalizzata; `usd` e' il controvalore totale del movimento."""
+        return {
+            'Date (UTC+1:00)': date, 'Token': token, 'Type': tx_type,
+            'Amount': qty, 'Price': (usd / qty) if qty else 0.0, 'Fee': fee,
+            'Notes': notes, 'Original Currency': 'USD',
+            'Source ID': row['_id'] + leg, 'Swap ID': swap_id
+        }
+
+    @classmethod
+    def _swap_id(cls, row, sold: str, bought: str) -> str:
+        return '' if {sold, bought} & cls.FIAT else row['_id']
+
+    @staticmethod
+    def _utc_to_rome(dates: pd.Series) -> pd.Series:
+        return parse_dates_safe(dates).dt.tz_localize('UTC').dt.tz_convert('Europe/Rome').dt.tz_localize(None)
+
+    @staticmethod
+    def _row_ids(df: pd.DataFrame, id_cols: List[str]) -> pd.Series:
+        """Identificativo stabile di ogni riga del CSV, per riconoscerla se reimportata.
+
+        Usa l'ID dell'exchange se c'e', altrimenti l'hash della riga originale;
+        il numero d'occorrenza distingue le operazioni davvero identiche.
+        """
+        cols = id_cols or sorted(df.columns)
+        key = df[cols].fillna('').astype(str).agg('|'.join, axis=1).map(
+            lambda s: hashlib.sha256(s.encode('utf-8')).hexdigest()[:20]
+        )
+        return key + '-' + key.groupby(key).cumcount().astype(str)
+
     @classmethod
     def _parse_crypto_com(cls, df: pd.DataFrame) -> pd.DataFrame:
         """
         Parser dedicato per l'export 'Crypto Transactions Record' di Crypto.com.
         Gestisce i conversion/exchange (Currency -> To Currency) come due righe
         (sell + buy), tutti gli altri movimenti come singola riga in base al
-        segno di 'Amount'. Il valore in USD arriva da 'Native Amount (in USD)'.
+        segno di 'Amount' (o transfer_in/transfer_out). Il valore in USD arriva da 'Native Amount (in USD)'.
         Le ricompense (REWARD_KEYWORDS nella 'Transaction Kind') entrano a
         costo di carico zero; gli altri movimenti (deposit, transfer, dust
         conversion, ecc.) mantengono il controvalore reale come costo base.
@@ -132,32 +213,25 @@ class CSVImporter:
             )
 
             if has_second_leg:
-                qty_sell = abs(amount)
-                price_sell = (native_usd / qty_sell) if qty_sell else 0.0
-                rows.append({
-                    'Date (UTC+1:00)': date, 'Token': currency, 'Type': 'sell',
-                    'Amount': qty_sell, 'Price': price_sell, 'Fee': 0.0,
-                    'Notes': notes, 'Original Currency': 'USD'
-                })
-
-                qty_buy = abs(to_amount)
-                price_buy = (native_usd / qty_buy) if qty_buy else 0.0
-                rows.append({
-                    'Date (UTC+1:00)': date, 'Token': str(to_currency).strip().upper(), 'Type': 'buy',
-                    'Amount': qty_buy, 'Price': price_buy, 'Fee': 0.0,
-                    'Notes': notes, 'Original Currency': 'USD'
-                })
+                bought = str(to_currency).strip().upper()
+                swap = cls._swap_id(row, currency, bought)
+                rows.append(cls._tx(row, date, currency, 'sell', abs(amount), native_usd, notes,
+                                    leg=':out', swap_id=swap))
+                rows.append(cls._tx(row, date, bought, 'buy', abs(to_amount), native_usd, notes,
+                                    leg=':in', swap_id=swap))
             else:
-                qty = abs(amount)
                 tx_type = 'buy' if amount >= 0 else 'sell'
-                price = 0.0 if is_reward else ((native_usd / qty) if qty else 0.0)
-                rows.append({
-                    'Date (UTC+1:00)': date, 'Token': currency, 'Type': tx_type,
-                    'Amount': qty, 'Price': price, 'Fee': 0.0,
-                    'Notes': notes, 'Original Currency': 'USD'
-                })
+                if is_reward:
+                    native_usd = 0.0
+                elif cls.CRYPTO_COM_TRANSFER.search(kind.lower()):
+                    tx_type = 'transfer_in' if amount >= 0 else 'transfer_out'
+                elif not any(k in kind.lower() for k in cls.CRYPTO_COM_TRADE):
+                    notes = f"{cls.VERIFY_TAG} {notes}"
+                rows.append(cls._tx(row, date, currency, tx_type, abs(amount), native_usd, notes))
 
-        return pd.DataFrame(rows, columns=cls.FINAL_COLUMNS)
+        out = pd.DataFrame(rows, columns=cls.FINAL_COLUMNS)
+        out['Date (UTC+1:00)'] = cls._utc_to_rome(out['Date (UTC+1:00)'])
+        return out
 
     # Type che duplica un'altra riga di conversione dello stesso evento
     # (lato "exchange" interno di Nexo): stessa data, stessa valuta, stesso
@@ -169,9 +243,8 @@ class CSVImporter:
     def _parse_nexo(cls, df: pd.DataFrame) -> pd.DataFrame:
         """
         Parser dedicato per l'export 'Transactions' di Nexo.
-        Usa il segno di 'Input Amount' per buy/sell: i movimenti interni
-        (lock/unlock, trasferimenti tra wallet Nexo) si compensano a somma
-        zero, mentre interessi/top-up/withdrawal spostano davvero la quantità.
+        Usa il segno di 'Input Amount' per buy/sell; depositi, prelievi e
+        movimenti interni (NEXO_TRANSFER) diventano transfer_in/transfer_out.
         Quando 'Input Currency' e 'Output Currency' differiscono (vere
         conversioni, es. Exchange) genera due righe (sell + buy), come per
         Crypto.com. Il valore arriva da 'USD Equivalent'.
@@ -246,38 +319,37 @@ class CSVImporter:
             )
 
             if is_conversion:
-                qty_sell = abs(in_amount)
-                price_sell = (usd_value / qty_sell) if qty_sell else 0.0
-                rows.append({
-                    'Date (UTC+1:00)': date, 'Token': in_token, 'Type': 'sell',
-                    'Amount': qty_sell, 'Price': price_sell,
-                    'Fee': fee if fee_currency == in_token else 0.0,
-                    'Notes': notes, 'Original Currency': 'USD'
-                })
-
-                qty_buy = abs(out_amount)
-                price_buy = (usd_value / qty_buy) if qty_buy else 0.0
-                rows.append({
-                    'Date (UTC+1:00)': date, 'Token': out_token, 'Type': 'buy',
-                    'Amount': qty_buy, 'Price': price_buy,
-                    'Fee': fee if fee_currency == out_token else 0.0,
-                    'Notes': notes, 'Original Currency': 'USD'
-                })
+                swap = cls._swap_id(row, in_token, out_token)
+                rows.append(cls._tx(row, date, in_token, 'sell', abs(in_amount), usd_value, notes,
+                                    fee=fee if fee_currency == in_token else 0.0,
+                                    leg=':out', swap_id=swap))
+                rows.append(cls._tx(row, date, out_token, 'buy', abs(out_amount), usd_value, notes,
+                                    fee=fee if fee_currency == out_token else 0.0,
+                                    leg=':in', swap_id=swap))
             else:
-                token = in_token or out_token
-                qty = abs(in_amount)
                 tx_type = 'buy' if in_amount >= 0 else 'sell'
-                is_reward = any(k in tx_kind.lower() for k in cls.REWARD_KEYWORDS)
-                price = 0.0 if is_reward else ((usd_value / qty) if qty else 0.0)
-                rows.append({
-                    'Date (UTC+1:00)': date, 'Token': token,
-                    'Type': tx_type, 'Amount': qty, 'Price': price, 'Fee': fee,
-                    'Notes': notes, 'Original Currency': 'USD'
-                })
+                if any(k in tx_kind.lower() for k in cls.REWARD_KEYWORDS):
+                    usd_value = 0.0
+                elif cls.NEXO_TRANSFER.fullmatch(tx_kind.strip().lower()):
+                    tx_type = 'transfer_in' if in_amount >= 0 else 'transfer_out'
+                else:
+                    notes = f"{cls.VERIFY_TAG} {notes}"
+                rows.append(cls._tx(row, date, in_token or out_token, tx_type, abs(in_amount),
+                                    usd_value, notes, fee=fee))
 
-        return pd.DataFrame(rows, columns=cls.FINAL_COLUMNS)
+        out = pd.DataFrame(rows, columns=cls.FINAL_COLUMNS)
+        out['Date (UTC+1:00)'] = cls._utc_to_rome(out['Date (UTC+1:00)'])
+        return out
 
     YOUHODLER_EXCLUDED_TYPES = {'BURNT'}
+    YOUHODLER_TYPES = {
+        'BUY': 'buy', 'SELL': 'sell',
+        'MINER_CLAIM_BLOCK': 'buy', 'SAVING_EARN': 'buy', 'REWARD_EARN': 'buy',
+        # HOLD/UNHOLD: blocco e sblocco di fondi che restano dell'utente.
+        'DEPOSIT': 'transfer_in', 'UNHOLD': 'transfer_in',
+        'WITHDRAWAL': 'transfer_out', 'HOLD': 'transfer_out',
+    }
+    YOUHODLER_REWARDS = {'MINER_CLAIM_BLOCK', 'SAVING_EARN', 'REWARD_EARN'}
 
     @classmethod
     def _parse_youhodler(cls, df: pd.DataFrame) -> pd.DataFrame:
@@ -310,59 +382,38 @@ class CSVImporter:
             )
 
             if is_exchange:
-                qty_sell = abs(amount)
-                price_sell = (amount_usd / qty_sell) if qty_sell else 0.0
-                rows.append({
-                    'Date (UTC+1:00)': date, 'Token': ticker, 'Type': 'sell',
-                    'Amount': qty_sell, 'Price': price_sell, 'Fee': fee,
-                    'Notes': notes, 'Original Currency': 'USD'
-                })
-                qty_buy = abs(conversion_amount)
-                price_buy = (amount_usd / qty_buy) if qty_buy else 0.0
-                rows.append({
-                    'Date (UTC+1:00)': date, 'Token': str(conversion_ticker).strip().upper(),
-                    'Type': 'buy', 'Amount': qty_buy, 'Price': price_buy, 'Fee': 0.0,
-                    'Notes': notes, 'Original Currency': 'USD'
-                })
+                bought = str(conversion_ticker).strip().upper()
+                swap = cls._swap_id(row, ticker, bought)
+                rows.append(cls._tx(row, date, ticker, 'sell', abs(amount), amount_usd, notes,
+                                    fee=fee, leg=':out', swap_id=swap))
+                rows.append(cls._tx(row, date, bought, 'buy', abs(conversion_amount), amount_usd, notes,
+                                    leg=':in', swap_id=swap))
                 continue
 
-            if tx_type in ('MINER_CLAIM_BLOCK', 'SAVING_EARN', 'REWARD_EARN'):
-                rows.append({
-                    'Date (UTC+1:00)': date, 'Token': ticker, 'Type': 'buy',
-                    'Amount': abs(amount), 'Price': 0.0, 'Fee': fee,
-                    'Notes': notes, 'Original Currency': 'USD'
-                })
-                continue
-
-            if tx_type in ('HOLD', 'UNHOLD'):
-                qty = abs(amount)
-                price = (amount_usd / qty) if qty else 0.0
-                rows.append({
-                    'Date (UTC+1:00)': date, 'Token': ticker,
-                    'Type': 'sell' if tx_type == 'HOLD' else 'buy',
-                    'Amount': qty, 'Price': price, 'Fee': fee,
-                    'Notes': notes, 'Original Currency': 'USD'
-                })
-                continue
-
-            if tx_type in ('DEPOSIT', 'WITHDRAWAL', 'BUY', 'SELL'):
-                qty = abs(amount)
-                price = (amount_usd / qty) if qty else 0.0
-                rows.append({
-                    'Date (UTC+1:00)': date, 'Token': ticker,
-                    'Type': 'buy' if tx_type in ('DEPOSIT', 'BUY') else 'sell',
-                    'Amount': qty, 'Price': price, 'Fee': fee,
-                    'Notes': notes, 'Original Currency': 'USD'
-                })
-                continue
+            if tx_type in cls.YOUHODLER_REWARDS:
+                amount_usd = 0.0
+            # Tipologie non previste: 'unknown', segnalate da validate_integrity.
+            rows.append(cls._tx(row, date, ticker, cls.YOUHODLER_TYPES.get(tx_type, 'unknown'),
+                                abs(amount), amount_usd, notes, fee=fee))
 
         return pd.DataFrame(rows, columns=cls.FINAL_COLUMNS)
 
     @classmethod
-    def _parse_generic(cls, df: pd.DataFrame, file_path: str) -> Optional[pd.DataFrame]:
+    def _generic_type(cls, value) -> str:
+        words = set(re.findall(r'[^\W\d_]+', str(value).lower()))
+        if words & {'transfer', 'trasferimento'}:
+            if words & {'in', 'entrata'}:
+                return 'transfer_in'
+            return 'transfer_out' if words & {'out', 'uscita'} else 'unknown'
+        return next((t for t, known in cls.TYPE_WORDS if words & known), 'unknown')
+
+    @classmethod
+    def _parse_generic(cls, df: pd.DataFrame, file_path: str, sep: str = ',') -> Optional[pd.DataFrame]:
         """Euristica generica basata su keyword, usata come fallback."""
         if df.empty or len(df.columns) <= 1:
             return None
+        # Un export dell'app stessa ha gia' il suo 'Source ID': va conservato.
+        df = df.drop(columns='_id') if 'Source ID' in df.columns else df.rename(columns={'_id': 'Source ID'})
 
         col_data = cls.detect_column(df.columns, cls.DATE_KEYWORDS)
         col_token = cls.detect_column(df.columns, cls.TOKEN_KEYWORDS)
@@ -434,35 +485,37 @@ class CSVImporter:
 
         for col in ['Amount', 'Price', 'Fee']:
             if col in df.columns:
-                df[col] = df[col].map(cls._parse_money)
+                # Nei CSV europei (';') una colonna che usa la virgola la usa come decimale.
+                eu = sep == ';' and df[col].astype(str).str.contains(',').any()
+                df[col] = df[col].map(lambda v, eu=eu: cls._parse_money(v, eu))
 
         df['Notes'] = df['Notes'].fillna("").astype(str)
 
         if 'Type' in df.columns:
-            df['Type'] = df['Type'].astype(str).str.lower()
-            df['Type'] = df['Type'].apply(
-                lambda x: 'buy' if 'in' in x or 'buy' in x or 'receive' in x
-                else ('sell' if 'out' in x or 'sell' in x or 'send' in x else 'unknown')
-            )
+            df['Type'] = df['Type'].map(cls._generic_type)
         else:
             df['Type'] = df['Amount'].apply(lambda x: 'sell' if x < 0 else 'buy')
-            df['Amount'] = df['Amount'].abs()
+        df['Amount'] = df['Amount'].abs()
 
         for col in cls.FINAL_COLUMNS:
             if col not in df.columns:
-                df[col] = "" if col == 'Notes' else 0
+                df[col] = "" if col in ('Notes', 'Swap ID') else 0
 
         return df[cls.FINAL_COLUMNS + ['Fee Currency', 'Wallet']]
 
     @classmethod
-    def _read_csv_flexible(cls, file_path: str) -> Optional[pd.DataFrame]:
-        """Legge un CSV provando separatori ed encoding piu' comuni."""
+    def _read_csv_flexible(cls, file_path: str) -> Optional[Tuple[pd.DataFrame, str]]:
+        """Legge un CSV provando separatori ed encoding piu' comuni; restituisce (dati, separatore).
+
+        Tutto come testo: gli hash di _row_ids non devono dipendere dai tipi
+        che pandas dedurrebbe dal resto del file.
+        """
         for encoding in ('utf-8-sig', 'utf-8', 'latin-1'):
             for sep in (',', ';', '\t'):
                 try:
-                    df = pd.read_csv(file_path, sep=sep, encoding=encoding)
+                    df = pd.read_csv(file_path, sep=sep, encoding=encoding, dtype=str)
                     if not df.empty and len(df.columns) > 1:
-                        return df
+                        return df, sep
                 except Exception:
                     continue
         return None
@@ -481,22 +534,30 @@ class CSVImporter:
         dfs = []
         for file_path in file_paths:
             try:
-                df = cls._read_csv_flexible(file_path)
-                if df is None:
+                letto = cls._read_csv_flexible(file_path)
+                if letto is None:
                     continue
+                df, sep = letto
 
                 df.columns = [c.strip() for c in df.columns]
                 columns_set = set(df.columns)
 
                 if cls.CRYPTO_COM_SIGNATURE.issubset(columns_set):
+                    df['_id'] = cls._row_ids(df, [])
                     parsed = cls._parse_crypto_com(df)
                 elif cls.NEXO_SIGNATURE.issubset(columns_set):
+                    df['_id'] = cls._row_ids(df, ['Transaction', 'Type'])
                     parsed = cls._parse_nexo(df)
                 elif cls.YOUHODLER_SIGNATURE.issubset(columns_set):
+                    df['_id'] = cls._row_ids(df, ['transaction_id'])
                     parsed = cls._parse_youhodler(df)
                 else:
-                    parsed = cls._parse_generic(df, file_path)
+                    df['_id'] = cls._row_ids(df, [])
+                    parsed = cls._parse_generic(df, file_path, sep)
 
+                if parsed is not None:
+                    fiat = parsed['Token'].astype(str).str.strip().str.upper().isin(cls.FIAT)
+                    parsed = parsed[~fiat].reset_index(drop=True)
                 if parsed is not None and not parsed.empty:
                     dfs.append(parsed)
 

@@ -18,6 +18,7 @@ def test_database_normalizza_token_type_e_decimali_eu(tmp_path):
             "Fee": "5,00",
             "Notes": "",
             "Original Currency": "eur",
+            "Source ID": "a",
         },
         {
             "Date (UTC+1:00)": "2025-01-11 10:00:00",
@@ -28,6 +29,7 @@ def test_database_normalizza_token_type_e_decimali_eu(tmp_path):
             "Fee": "0",
             "Notes": "",
             "Original Currency": "USD",
+            "Source ID": "b",
         },
     ])
 
@@ -54,15 +56,15 @@ def test_add_transactions_deduplica_e_mantiene_indici_univoci_per_delete(tmp_pat
     db = TransactionDatabase(str(db_path))
 
     first = pd.DataFrame([
-        ["2025-01-10 10:00:00", "BTC", "buy", 1.0, 50000.0, 0.0, "op1", "EUR"],
-        ["2025-01-15 10:00:00", "ETH", "buy", 2.0, 2500.0, 0.0, "op2", "EUR"],
+        ["2025-01-10 10:00:00", "BTC", "buy", 1.0, 50000.0, 0.0, "op1", "EUR", "a"],
+        ["2025-01-15 10:00:00", "ETH", "buy", 2.0, 2500.0, 0.0, "op2", "EUR", "b"],
     ], columns=TransactionDatabase.DEFAULT_COLUMNS)
     assert db.add_transactions(first) == 2
 
     # Aggiunge una riga duplicata + una nuova: verifica che gli indici restino univoci 0..2
     second = pd.DataFrame([
-        ["2025-01-10 10:00:00", "BTC", "buy", 1.0, 50000.0, 0.0, "op1", "EUR"],  # duplicato
-        ["2025-01-20 10:00:00", "SOL", "buy", 10.0, 150.0, 0.0, "op3", "EUR"],
+        ["2025-01-10 10:00:00", "BTC", "buy", 1.0, 50000.0, 0.0, "op1", "EUR", "a"],  # duplicato
+        ["2025-01-20 10:00:00", "SOL", "buy", 10.0, 150.0, 0.0, "op3", "EUR", "c"],
     ], columns=TransactionDatabase.DEFAULT_COLUMNS)
     assert db.add_transactions(second) == 1
 
@@ -76,14 +78,14 @@ def test_add_transactions_deduplica_e_mantiene_indici_univoci_per_delete(tmp_pat
     assert len(db.get_dataframe()) == 2
 
 
-def test_deduplica_include_price_e_validate_integrity(tmp_path):
+def test_validate_integrity_segnala_saldo_e_timestamp(tmp_path):
     db_path = tmp_path / "db2.csv"
     db = TransactionDatabase(str(db_path))
 
     rows = pd.DataFrame([
-        ["2025-04-06 21:45:00", "GRAM", "buy", 10.0, 3.00, 0.0, "", "USD"],
-        ["2025-04-06 21:45:00", "GRAM", "buy", 10.0, 3.10, 0.0, "", "USD"],
-        ["2025-04-06 21:45:00", "GRAM", "sell", 25.0, 3.20, 0.0, "", "USD"],
+        ["2025-04-06 21:45:00", "GRAM", "buy", 10.0, 3.00, 0.0, "", "USD", "a"],
+        ["2025-04-06 21:45:00", "GRAM", "buy", 10.0, 3.10, 0.0, "", "USD", "b"],
+        ["2025-04-06 21:45:00", "GRAM", "sell", 25.0, 3.20, 0.0, "", "USD", "c"],
     ], columns=TransactionDatabase.DEFAULT_COLUMNS)
     assert db.add_transactions(rows) == 3
 

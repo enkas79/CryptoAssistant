@@ -17,7 +17,7 @@ from PyQt6.QtWidgets import (
     QCheckBox, QStackedWidget, QProgressBar, QApplication, QScrollArea,
     QMainWindow, QDialog, QProgressDialog
 )
-from PyQt6.QtCore import Qt, QDate
+from PyQt6.QtCore import Qt, QDate, QTimer
 from PyQt6.QtGui import QColor, QAction
 
 
@@ -133,6 +133,8 @@ class TradingTerminalWindow(QMainWindow):
         if self.df_master is not None and not self.df_master.empty:
             self.aggiorna_menu_token()
             self.avvia_download_storico()
+            if self.database.is_legacy:
+                QTimer.singleShot(0, self._archivia_vecchio_formato)
     
     def initUI(self):
         """Initialize the user interface."""
@@ -998,8 +1000,40 @@ class TradingTerminalWindow(QMainWindow):
         except Exception as e:
             QMessageBox.critical(self, "Errore", f"Errore nella generazione del report fiscale: {e}")
 
+    def _archivia_vecchio_formato(self) -> bool:
+        """Propone di archiviare i dati importati prima di 'Source ID'. True se si puo' importare."""
+        if not self.database.is_legacy:
+            return True
+        risposta = QMessageBox.question(
+            self, "Dati da reimportare",
+            "I dati salvati provengono da una versione che poteva invertire giorno e mese e "
+            "tassare prelievi e scambi tra cripto. Non sono correggibili: vanno reimportati "
+            "i CSV originali.\n\n"
+            "Archivio il vecchio file e svuoto il database? Eliminazioni manuali e prezzi "
+            "ricalcolati andranno rifatti.\n\n"
+            "Con «No» puoi consultare i vecchi dati, ma non importare; i calcoli fiscali "
+            "restano inaffidabili.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No
+        )
+        if risposta != QMessageBox.StandardButton.Yes:
+            return False
+        try:
+            archivio = self.database.archive_and_clear()
+        except OSError as e:
+            QMessageBox.critical(self, "Dati da reimportare", f"Archiviazione non riuscita:\n{e}")
+            return False
+        self._svuota_vista()
+        QMessageBox.information(
+            self, "Dati da reimportare",
+            f"Vecchi dati archiviati in:\n{archivio}\n\nOra importa i CSV originali."
+        )
+        return True
+
     def importa_files(self):
         """Import CSV files with transactions."""
+        if not self._archivia_vecchio_formato():
+            return
         paths, _ = QFileDialog.getOpenFileNames(
             self, "Seleziona CSV", os.path.dirname(self._percorso_salvataggio("x")),
             "CSV Files (*.csv)"
@@ -1042,6 +1076,21 @@ class TradingTerminalWindow(QMainWindow):
             return
 
         cancellato_su_disco = self.database.clear_all()
+        self._svuota_vista()
+
+        if not cancellato_su_disco:
+            QMessageBox.warning(
+                self, "Reset Database",
+                "⚠️ La vista è stata svuotata, ma non sono riuscito a cancellare il file "
+                "dati su disco (potrebbe essere in uso da un altro programma, es. antivirus "
+                "o sincronizzazione cloud). Se non lo risolvi, al prossimo avvio dell'app le "
+                "vecchie transazioni potrebbero ricomparire sommandosi a quelle reimportate ora."
+            )
+            return
+        QMessageBox.information(self, "Reset Database", "✅ Database svuotato. Puoi importare nuovi file CSV.")
+
+    def _svuota_vista(self):
+        """Azzera tabella, etichette e grafico dopo lo svuotamento del database."""
         self.df_master = None
         self.prezzi_live = {}
         self.tabella.setRowCount(0)
@@ -1057,17 +1106,6 @@ class TradingTerminalWindow(QMainWindow):
         self.canvas.draw()
 
         self.aggiorna_menu_token()
-
-        if not cancellato_su_disco:
-            QMessageBox.warning(
-                self, "Reset Database",
-                "⚠️ La vista è stata svuotata, ma non sono riuscito a cancellare il file "
-                "dati su disco (potrebbe essere in uso da un altro programma, es. antivirus "
-                "o sincronizzazione cloud). Se non lo risolvi, al prossimo avvio dell'app le "
-                "vecchie transazioni potrebbero ricomparire sommandosi a quelle reimportate ora."
-            )
-            return
-        QMessageBox.information(self, "Reset Database", "✅ Database svuotato. Puoi importare nuovi file CSV.")
 
     def aggiorna_menu_token(self):
         """Update the token dropdown menu."""
@@ -1334,10 +1372,8 @@ class TradingTerminalWindow(QMainWindow):
                     item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
                 item_note.setTextAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
                 
-                if 'buy' in str(row['Type']).lower():
-                    item_type.setForeground(QColor("#28a745"))
-                else:
-                    item_type.setForeground(QColor("#dc3545"))
+                colore_tipo = {'buy': "#28a745", 'sell': "#dc3545"}.get(row['Type'], "#6c757d")
+                item_type.setForeground(QColor(colore_tipo))
 
                 self.tabella.setItem(r, 0, item_data)
                 self.tabella.setItem(r, 1, item_type)

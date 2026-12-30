@@ -8,6 +8,14 @@ from typing import Dict, List, Optional
 from datetime import datetime
 
 
+# Token rimborsabili al valore nominale di una valuta ufficiale: scambiarli con
+# una cripto e' realizzo (circ. AdE 30/E/2023). USDT e' incluso per prudenza.
+E_MONEY_TOKENS = {
+    'USDT', 'USDC', 'EURC', 'EURT', 'EURI', 'EURCV', 'EURE',
+    'PYUSD', 'FDUSD', 'TUSD', 'USDP', 'BUSD', 'GUSD', 'RLUSD', 'USDG',
+}
+
+
 @dataclass
 class TaxRule:
     """
