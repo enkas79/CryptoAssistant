@@ -62,6 +62,18 @@ def _num(x: float) -> str:
     return s.translate(str.maketrans({".": ","})) if "." in s else s
 
 
+def _price(x: float) -> str:
+    """Prezzo unitario in formato italiano: 2 decimali se >= 1 (o 0), fino a 8 decimali se < 1."""
+    if x == 0 or abs(x) >= 1.0:
+        return _eur(x)
+    s = f"{x:.8f}".rstrip("0").rstrip(".")
+    if "." in s:
+        _, dec = s.split(".", 1)
+        if len(dec) < 2:
+            s = f"{x:.2f}"
+    return s.replace(".", ",")
+
+
 def dati_da_summary(
     summary: Dict,
     wallet_map: Optional[Dict[str, str]] = None,
@@ -231,7 +243,7 @@ def genera_dichiarazione_docx(
             )
             punto(
                 f"Di aver effettuato le seguenti vendite di criptovaluta {v.denominazione}: {elenco}. "
-                f"Tale criptoattivita' era detenuta ad un prezzo medio di carico di {_eur(v.pmc)} EUR "
+                f"Tale criptoattivita' era detenuta ad un prezzo medio di carico di {_price(v.pmc)} EUR "
                 f"per un controvalore di {_eur(v.controvalore_carico)} EUR."
             )
             if v.plusvalenze:

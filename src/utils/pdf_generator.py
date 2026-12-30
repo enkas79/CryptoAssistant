@@ -58,6 +58,13 @@ def _line(pdf: FPDF, text: str, h: float = 6, bold: bool = False, size: int = 10
     pdf.multi_cell(0, h, _pdf_safe(text), new_x=XPos.LMARGIN, new_y=YPos.NEXT)
 
 
+def _fmt_price(price: float) -> str:
+    """Formatta un prezzo evitando 0.0000 per valori positivi < 0.0001."""
+    if 0 < abs(price) < 0.0001:
+        return f"{price:.8f}".rstrip("0")
+    return f"{price:,.4f}"
+
+
 class FiscalReportGenerator:
     """
     Generates fiscal reports in PDF format for cryptocurrency transactions.
@@ -171,7 +178,7 @@ class FiscalReportGenerator:
                         (25, d_str),
                         (15, str(row['Type']).upper()[:4]),
                         (30, f"{float(row['Amount']):.6f}"),
-                        (30, f"{price_hist:,.4f}"),
+                        (30, _fmt_price(price_hist)),
                         (30, f"{val_tot_riga:,.2f}"),
                         (60, _fit(pdf, str(row.get('Notes', '')), 60)),
                     ]
@@ -313,7 +320,7 @@ class FiscalReportGenerator:
                 for e in taxable_transactions:
                     riga_tabella([
                         str(e["date"]), str(e["token"]), f"{e['amount']:.6f}",
-                        f"{e['buy_price']:,.4f}", f"{e['sell_price']:,.4f}", f"{e['gain']:,.2f}",
+                        _fmt_price(e['buy_price']), _fmt_price(e['sell_price']), f"{e['gain']:,.2f}",
                     ], w_rt)
 
             all_transactions = tax_summary.get("all_transactions", [])
@@ -331,7 +338,7 @@ class FiscalReportGenerator:
                 for tx in all_transactions:
                     riga_tabella([
                         str(tx["date"]), str(tx["token"]), str(tx["type"]),
-                        f"{tx['amount']:.6f}", f"{tx['price']:,.4f}", f"{tx['total']:,.2f}",
+                        f"{tx['amount']:.6f}", _fmt_price(tx['price']), f"{tx['total']:,.2f}",
                         str(tx.get("notes", "")),
                     ], w_all)
 

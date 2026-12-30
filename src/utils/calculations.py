@@ -374,8 +374,9 @@ def calculate_invested_over_time(
     def row_flow(row) -> float:
         price = row['Price']
         rate = _tx_rate(row, currency, exchange_rate, rate_for_date)
-        value = (row['Amount'] * price * rate) + (row['Fee'] * rate)
-        return value if str(row['Type']).lower() == 'buy' else -value
+        gross = row['Amount'] * price * rate
+        fee = row['Fee'] * rate
+        return (gross + fee) if str(row['Type']).lower() == 'buy' else -(gross - fee)
 
     flows = df.apply(row_flow, axis=1)
     days = df['Date (UTC+1:00)'].dt.date

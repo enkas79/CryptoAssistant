@@ -54,12 +54,19 @@ class CSVImporter:
 
     @staticmethod
     def _parse_money(value) -> float:
-        """Converte stringhe tipo '$1,264.09', '1.264,09 EUR', '12,50' o '-' in float."""
+        """Converte numeri o stringhe tipo '$1,264.09', '1.264,09 EUR', '5.11e-06' o '-' in float."""
         if pd.isna(value):
             return 0.0
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return float(value)
         s = str(value).strip()
         if s in ('', '-', 'nan', 'None'):
             return 0.0
+        if re.fullmatch(r'[+-]?\d+(?:\.\d+)?[eE][+-]?\d+', s):
+            try:
+                return float(s)
+            except ValueError:
+                return 0.0
         s = re.sub(r'[^0-9.,\-]', '', s)
         if not s or s == '-':
             return 0.0

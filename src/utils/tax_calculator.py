@@ -341,55 +341,59 @@ class TaxCalculator:
         Abbina acquisti e vendite col metodo previsto dalla regola nazionale
         (`cost_basis_method`: "LIFO" per l'Italia, "FIFO" altrove).
 
-        Le righe con prezzo <= 0 (trasferimenti tra wallet, fee di rete, reward
-        non ancora valorizzati) NON sono cessioni/acquisti a titolo oneroso:
-        vengono ignorate sia come lotti sia come realizzo. Vanno valorizzate a
-        parte (vedi `zero_price_rows`).
+        - Gli acquisti con prezzo <= 0 (reward, airdrop, earn/staking non
+          ancora valorizzati) entrano come lotti a costo base 0, in modo da
+          mantenere la quantità coerente con `holdings_bounds` e `build_quadro_rw`
+          ed evitare falsi "unmatched" alla vendita.
+        - Le vendite con prezzo <= 0 (trasferimenti tra wallet, fee di rete)
+          NON sono cessioni a titolo oneroso: non generano plusvalenza/minusvalenza,
+          ma riducono la quantità disponibile.
         """
         method = self._cost_basis_method().upper()
         taxable_events: List[TaxableEvent] = []
 
         for token in df['Token'].unique():
             token_df = df[df['Token'] == token].sort_values('Date (UTC+1:00)', kind='stable')
-            token_df = token_df[token_df['Price'] > 0]
             tipo = token_df['Type'].astype(str).str.lower()
 
             if method == 'PMC':
-                # Media ponderata: accumula gli acquisti valorizzati e scarica
-                # proporzionalmente alle vendite. Finche' la posizione resta aperta
-                # il PMC e' identico alla media statica; se la posizione si azzera
-                # completamente, un successivo riacquisto riparte dal nuovo costo.
+                # Media ponderata: accumula gli acquisti (inclusi quelli a costo 0)
+                # e scarica proporzionalmente alle vendite. Le vendite a prezzo <= 0
+                # riducono la quantità senza generare TaxableEvent.
                 qty_pool = 0.0
                 cost_pool = 0.0
                 for _, row in token_df.iterrows():
                     tx_type = str(row['Type']).lower()
                     amt = float(row['Amount'])
+                    price = float(row['Price'])
                     if tx_type == 'buy':
                         qty_pool += amt
-                        cost_pool += amt * float(row['Price']) + float(row.get('Fee', 0) or 0)
+                        if price > 0:
+                            cost_pool += amt * price
                     elif tx_type == 'sell':
                         if qty_pool <= 1e-12:
-                            if unmatched_out is not None and (
+                            if price > 0 and unmatched_out is not None and (
                                 year_filter is None or row['Date (UTC+1:00)'].year == year_filter
                             ):
                                 unmatched_out[token] = unmatched_out.get(token, 0.0) + amt
                             continue
                         pmc = cost_pool / qty_pool
                         match_amt = min(amt, qty_pool)
-                        if amt - match_amt > 1e-9 and unmatched_out is not None and (
-                            year_filter is None or row['Date (UTC+1:00)'].year == year_filter
-                        ):
-                            unmatched_out[token] = unmatched_out.get(token, 0.0) + (amt - match_amt)
-                        taxable_events.append(TaxableEvent(
-                            date=row['Date (UTC+1:00)'],
-                            token=token,
-                            amount=match_amt,
-                            buy_price=pmc,
-                            sell_price=float(row['Price']),
-                            gain=(float(row['Price']) - pmc) * match_amt,
-                            fee=float(row.get('Fee', 0) or 0) * (match_amt / amt if amt > 0 else 1.0),
-                            holding_days=0,
-                        ))
+                        if price > 0:
+                            if amt - match_amt > 1e-9 and unmatched_out is not None and (
+                                year_filter is None or row['Date (UTC+1:00)'].year == year_filter
+                            ):
+                                unmatched_out[token] = unmatched_out.get(token, 0.0) + (amt - match_amt)
+                            taxable_events.append(TaxableEvent(
+                                date=row['Date (UTC+1:00)'],
+                                token=token,
+                                amount=match_amt,
+                                buy_price=pmc,
+                                sell_price=price,
+                                gain=(price - pmc) * match_amt,
+                                fee=float(row.get('Fee', 0) or 0) * (match_amt / amt if amt > 0 else 1.0),
+                                holding_days=0,
+                            ))
                         cost_pool -= pmc * match_amt
                         qty_pool -= match_amt
                         if qty_pool <= 1e-12:
@@ -404,6 +408,7 @@ class TaxCalculator:
                 sell_date = sell['Date (UTC+1:00)']
                 sell_amount = float(sell['Amount'])
                 sell_price = float(sell['Price'])
+                is_taxable_sell = sell_price > 0
                 remaining_amount = sell_amount
 
                 # Lotti disponibili: acquistati non dopo la vendita e non esauriti.
@@ -420,29 +425,30 @@ class TaxCalculator:
 
                     match_amount = min(remaining_amount, buy['Amount'])
                     buy_date = buy['Date (UTC+1:00)']
-                    buy_price = float(buy['Price'])
-                    gain = (sell_price - buy_price) * match_amount
-                    holding_days = (
-                        (sell_date - buy_date).days
-                        if isinstance(sell_date, datetime) and isinstance(buy_date, datetime)
-                        else 0
-                    )
+                    buy_price = max(float(buy['Price']), 0.0)
 
-                    taxable_events.append(TaxableEvent(
-                        date=sell_date,
-                        token=token,
-                        amount=match_amount,
-                        buy_price=buy_price,
-                        sell_price=sell_price,
-                        gain=gain,
-                        fee=float(sell.get('Fee', 0) or 0) * (match_amount / sell_amount) if sell_amount > 0 else 0,
-                        holding_days=holding_days,
-                    ))
+                    if is_taxable_sell:
+                        gain = (sell_price - buy_price) * match_amount
+                        holding_days = (
+                            (sell_date - buy_date).days
+                            if isinstance(sell_date, datetime) and isinstance(buy_date, datetime)
+                            else 0
+                        )
+                        taxable_events.append(TaxableEvent(
+                            date=sell_date,
+                            token=token,
+                            amount=match_amount,
+                            buy_price=buy_price,
+                            sell_price=sell_price,
+                            gain=gain,
+                            fee=float(sell.get('Fee', 0) or 0) * (match_amount / sell_amount) if sell_amount > 0 else 0,
+                            holding_days=holding_days,
+                        ))
 
                     buy['Amount'] -= match_amount
                     remaining_amount -= match_amount
 
-                if remaining_amount > 1e-9 and unmatched_out is not None and (
+                if is_taxable_sell and remaining_amount > 1e-9 and unmatched_out is not None and (
                     year_filter is None or (isinstance(sell_date, datetime) and sell_date.year == year_filter)
                 ):
                     unmatched_out[token] = unmatched_out.get(token, 0.0) + remaining_amount

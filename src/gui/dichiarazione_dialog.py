@@ -173,7 +173,7 @@ class DichiarazioneDialog(QDialog):
         cella(COL_VF, f"{a.valore_finale:.2f}" if a.valore_finale else "")
         d, q, c = a.acquisto if a.acquisto else ("", "", "")
         cella(COL_DACQ, d)
-        cella(COL_QACQ, q if q == "" else f"{q:g}")
+        cella(COL_QACQ, q if q == "" else f"{float(q):.8f}".rstrip("0").rstrip("."))
         cella(COL_CACQ, c if c == "" else f"{c:.2f}")
         for col, val in ((COL_STK, a.staking), (COL_MON, a.solo_monitoraggio)):
             chk = QCheckBox()
@@ -182,8 +182,17 @@ class DichiarazioneDialog(QDialog):
 
     @staticmethod
     def _f(item) -> float:
+        if item is None:
+            return 0.0
+        s = str(item.text()).strip()
+        if not s:
+            return 0.0
+        if "," in s and "." in s:
+            s = s.replace(".", "").replace(",", ".") if s.rfind(",") > s.rfind(".") else s.replace(",", "")
+        elif "," in s:
+            s = s.replace(",", ".")
         try:
-            return float(str(item.text()).strip().replace(",", ".")) if item and item.text().strip() else 0.0
+            return float(s)
         except (ValueError, AttributeError):
             return 0.0
 

@@ -95,3 +95,11 @@ def test_dati_da_summary_costruisce_le_strutture():
     assert vendite[0].pmc == 32000.0
     assert vendite[0].controvalore_carico == 1600.0
 
+
+def test_prezzo_unitario_minore_di_uno_conserva_decimali(tmp_path):
+    v = [VenditaAsset("VSN", [("07/12/2026", 1722.38, 56.95)], 0.03306, 56.95, [])]
+    out = tmp_path / "vsn.docx"
+    genera_dichiarazione_docx(_anagrafica(), [], v, 2026, str(out))
+    txt = _testo(out)
+    assert "prezzo medio di carico di 0,03306 EUR" in txt
+

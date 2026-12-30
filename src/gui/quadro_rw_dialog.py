@@ -80,9 +80,9 @@ class QuadroRWDialog(QDialog):
             p_in = pf_in.get(token, 0.0)
             p_fin = pf_fin.get(token, 0.0)
             self.tabella.setItem(riga, self.COL_PREZZO_IN,
-                                 QTableWidgetItem(f"{p_in:.6f}" if p_in else ""))
+                                 QTableWidgetItem(self._fmt_price(p_in) if p_in else ""))
             self.tabella.setItem(riga, self.COL_PREZZO_FIN,
-                                 QTableWidgetItem(f"{p_fin:.6f}" if p_fin else ""))
+                                 QTableWidgetItem(self._fmt_price(p_fin) if p_fin else ""))
             self._marca_mancante(riga, self.COL_PREZZO_IN)
             self._marca_mancante(riga, self.COL_PREZZO_FIN)
 
@@ -166,20 +166,34 @@ class QuadroRWDialog(QDialog):
     def _prezzi_pronti(self, prezzi_inizio: Dict[str, float], prezzi_fine: Dict[str, float]) -> None:
         for riga, (token, _, _) in enumerate(self._bounds):
             if token in prezzi_inizio:
-                self.tabella.item(riga, self.COL_PREZZO_IN).setText(f"{prezzi_inizio[token]:.6f}")
+                self.tabella.item(riga, self.COL_PREZZO_IN).setText(self._fmt_price(prezzi_inizio[token]))
                 self._smarca(riga, self.COL_PREZZO_IN)
             if token in prezzi_fine:
-                self.tabella.item(riga, self.COL_PREZZO_FIN).setText(f"{prezzi_fine[token]:.6f}")
+                self.tabella.item(riga, self.COL_PREZZO_FIN).setText(self._fmt_price(prezzi_fine[token]))
                 self._smarca(riga, self.COL_PREZZO_FIN)
         self.btn_scarica.setEnabled(True)
         self.btn_scarica.setText("↻ Scarica quotazioni")
 
     @staticmethod
+    def _fmt_price(val: float) -> str:
+        """Formatta un prezzo preservando fino a 8 decimali per valori < 0.0001."""
+        if 0 < abs(val) < 0.0001:
+            return f"{val:.8f}".rstrip("0")
+        return f"{val:.6f}"
+
+    @staticmethod
     def _num(item) -> float:
         if item is None:
             return 0.0
+        s = str(item.text()).strip()
+        if not s:
+            return 0.0
+        if "," in s and "." in s:
+            s = s.replace(".", "").replace(",", ".") if s.rfind(",") > s.rfind(".") else s.replace(",", "")
+        elif "," in s:
+            s = s.replace(",", ".")
         try:
-            return float(item.text().strip().replace(",", "."))
+            return float(s)
         except (ValueError, AttributeError):
             return 0.0
 

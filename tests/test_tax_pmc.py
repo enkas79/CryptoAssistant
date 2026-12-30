@@ -59,3 +59,16 @@ def test_pmc_azzera_il_ciclo_quando_la_posizione_si_chiude():
 
     assert result.capital_gain == pytest.approx(100.0)
 
+
+def test_pmc_esclude_fee_come_lifo_e_include_acquisti_a_costo_zero():
+    df = _df([
+        ["2025-01-10", "VSN", "buy", 100.0, 1.0, 10.0, "EUR"],   # cost_pool = 100 (fee esclusa)
+        ["2025-02-10", "VSN", "buy", 100.0, 0.0, 0.0, "EUR"],    # qty = 200, PMC = 0.5
+        ["2025-03-10", "VSN", "sell", 200.0, 1.5, 5.0, "EUR"],   # gain = (1.5 - 0.5) * 200 = 200
+    ])
+    calc = TaxCalculator(country_code="IT", cost_basis_method="PMC")
+
+    result = calc.calculate_taxes(df, 2025)
+
+    assert result.capital_gain == pytest.approx(200.0)
+

@@ -114,3 +114,18 @@ def test_import_generico_con_separatore_punto_e_virgola_e_bom(tmp_path):
     assert df.loc[0, "Amount"] == pytest.approx(1.5)
     assert df.loc[0, "Price"] == pytest.approx(2100.50)
     assert df.loc[0, "Fee"] == pytest.approx(2.50)
+
+
+def test_parse_money_notazione_scientifica_e_piccoli_decimali(tmp_path):
+    assert CSVImporter._parse_money("5.11e-06") == pytest.approx(0.00000511)
+    assert CSVImporter._parse_money(5.11e-06) == pytest.approx(0.00000511)
+
+    csv_file = tmp_path / "dust.csv"
+    csv_file.write_text(
+        "Date (UTC+1:00),Token,Type,Price (USD),Amount,Fee,Notes\n"
+        "2025-03-05 17:15:00,BTC,sell,93186.97,0.00000511,--,dust\n",
+        encoding="utf-8",
+    )
+    dfs = CSVImporter.import_from_csv([str(csv_file)])
+    assert len(dfs) == 1
+    assert dfs[0].loc[0, "Amount"] == pytest.approx(0.00000511)

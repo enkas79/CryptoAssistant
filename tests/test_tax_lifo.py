@@ -53,3 +53,35 @@ def test_vendita_a_prezzo_zero_non_e_cessione():
 
     assert result.capital_gain == pytest.approx(0.0)
     assert result.taxable_transactions == []
+
+
+def test_acquisto_a_prezzo_zero_entra_come_lotto_a_costo_zero():
+    """Reward/earn a prezzo 0 coprono la vendita successiva con costo base 0."""
+    df = _df([
+        ["2025-01-10", "VSN", "buy", 100.0, 0.10, 0.0, "EUR"],
+        ["2025-06-10", "VSN", "buy", 50.0, 0.0, 0.0, "EUR"],
+        ["2025-12-10", "VSN", "sell", 150.0, 0.20, 0.0, "EUR"],
+    ])
+    calc = TaxCalculator(country_code="IT")
+
+    result = calc.calculate_taxes(df, 2025)
+
+    # LIFO: 50 * (0.20 - 0.0) + 100 * (0.20 - 0.10) = 10 + 10 = 20
+    assert result.capital_gain == pytest.approx(20.0)
+    assert not any("storico incompleto" in n for n in result.notes)
+
+
+def test_vendita_a_prezzo_zero_riduce_quantita_disponibile():
+    """Un trasferimento/fee di rete a prezzo 0 consuma quantità senza generare gain/loss."""
+    df = _df([
+        ["2025-01-10", "TRX", "buy", 10.0, 0.30, 0.0, "EUR"],
+        ["2025-02-10", "TRX", "sell", 2.0, 0.0, 0.0, "EUR"],
+        ["2025-03-10", "TRX", "sell", 8.0, 0.40, 0.0, "EUR"],
+    ])
+    calc = TaxCalculator(country_code="IT")
+
+    result = calc.calculate_taxes(df, 2025)
+
+    assert len(result.taxable_transactions) == 1
+    assert result.taxable_transactions[0]["amount"] == pytest.approx(8.0)
+    assert result.capital_gain == pytest.approx(0.80)
