@@ -103,3 +103,28 @@ def test_prezzo_unitario_minore_di_uno_conserva_decimali(tmp_path):
     txt = _testo(out)
     assert "prezzo medio di carico di 0,03306 EUR" in txt
 
+
+
+def test_posizione_chiusa_perdita_e_clausola_patrimoni(tmp_path):
+    summary = {
+        "year": 2025,
+        "quadro_rw": [{"token": "BTC", "quantita_iniziale": 1.0, "valore_iniziale": 90000.0,
+                       "quantita_finale": 0.0, "valore_finale": 50000.0}],
+        "taxable_transactions": [{"date": "01/02/2025", "token": "BTC", "amount": 1.0,
+                                  "buy_price": 50500.0, "gain": -500.0}],
+        "all_transactions": [{"date": "01/02/2025", "token": "BTC", "type": "sell", "amount": 1.0,
+                              "price": 50000.0, "total": 50000.0}],
+    }
+    assets, vendite = dati_da_summary(summary)
+    out = tmp_path / "x.docx"
+
+    genera_dichiarazione_docx(_anagrafica(), assets, vendite, 2025, str(out))
+    txt = _testo(out)
+    assert "pari a 0,00 EUR alla data del 31/12/2025, essendo stata interamente ceduta" in txt
+    assert "per un controvalore di 50.000,00 EUR;" in txt
+    assert "minusvalenza pari a 500,00 EUR" in txt and "plusvalenza" not in txt
+    assert "altri patrimoni esteri" not in txt
+
+    genera_dichiarazione_docx(_anagrafica(), assets, vendite, 2025, str(out),
+                              nessun_altro_patrimonio_estero=True)
+    assert "Di non possedere altri patrimoni esteri" in _testo(out)
