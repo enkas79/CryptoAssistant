@@ -256,7 +256,7 @@ class TransactionDatabase:
         if da_verificare.any():
             warnings.append(
                 f"{int(da_verificare.sum())} righe marcate {CSVImporter.VERIFY_TAG} nelle note: "
-                "vendita o trasferimento? L'exchange usa una tipologia non prevista."
+                "tipologia assente o non prevista, il segno (acquisto/vendita) va controllato."
             )
 
         for token in sorted(df['Token'].astype(str).unique()):

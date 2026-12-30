@@ -125,3 +125,19 @@ def test_validate_segnala_righe_escluse_e_storico_mancante(tmp_path):
                                  "xx;BTC;Acquisto;1;1\n05/03/2025;ETH;Boh;1;1\n05/03/2025;SOL;Deposito;1;1\n"))
     testo = "\n".join(db.validate_integrity())
     assert "tipo non riconosciuto" in testo and "senza data" in testo and "SOL: depositati" in testo
+
+
+def test_colonna_operazione_con_premi_e_commissioni(tmp_path):
+    df = _importa(tmp_path,
+                  "data;token;operazione;quantita;importo_eur;prezzo_unitario_eur\n"
+                  "2025-01-01;BTC;acquisto;0,5;20000,00;40000,000000\n"
+                  "2025-01-02;BTC;premio;0,01;0,00;\n"
+                  "2025-01-03;BTC;commissione in moneta;0,002;0,00;\n"
+                  "2025-01-04;BTC;vendita;0,1;5000,00;50000,000000\n")
+    assert list(df["Type"]) == ["buy", "buy", "sell", "sell"]
+    assert list(df["Price"]) == [40000.0, 0.0, 0.0, 50000.0]
+
+
+def test_senza_tipo_ne_segni_le_righe_vanno_verificate(tmp_path):
+    df = _importa(tmp_path, "Data;Token;Quantita;Prezzo\n2025-01-01;BTC;1;10\n")
+    assert CSVImporter.VERIFY_TAG in df.loc[0, "Notes"]

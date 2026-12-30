@@ -49,10 +49,10 @@ class CSVImporter:
         ('transfer_in', {'deposit', 'deposito'}),
         ('transfer_out', {'withdraw', 'withdrawal', 'prelievo'}),
         ('sell', {'sell', 'sold', 'sale', 'vendita', 'vendi', 'venduto', 'out', 'outgoing',
-                  'send', 'sent', 'uscita'}),
+                  'send', 'sent', 'uscita', 'commissione', 'fee'}),
         ('buy', {'buy', 'bought', 'purchase', 'acquisto', 'acquista', 'acquistato', 'in',
                  'incoming', 'receive', 'received', 'entrata', 'reward', 'staking', 'airdrop',
-                 'interest', 'earn', 'mining', 'cashback'}),
+                 'interest', 'earn', 'mining', 'cashback', 'premio', 'ricompensa'}),
     )
 
     # Firme (colonne obbligatorie) usate per riconoscere i formati noti
@@ -417,7 +417,10 @@ class CSVImporter:
 
         col_data = cls.detect_column(df.columns, cls.DATE_KEYWORDS)
         col_token = cls.detect_column(df.columns, cls.TOKEN_KEYWORDS)
-        col_type = cls.detect_column(df.columns, cls.TYPE_KEYWORDS)
+        # 'operazione' solo come nome esatto: 'Data operazione' non e' il tipo.
+        col_type = cls.detect_column(df.columns, cls.TYPE_KEYWORDS) or next(
+            (c for c in df.columns if c.upper() == 'OPERAZIONE'), None
+        )
         col_amount = cls.detect_column(df.columns, cls.AMOUNT_KEYWORDS)
         col_price = cls.detect_column(df.columns, cls.PRICE_KEYWORDS)
         col_fee = cls.detect_column(df.columns, cls.FEE_KEYWORDS)
@@ -494,6 +497,9 @@ class CSVImporter:
         if 'Type' in df.columns:
             df['Type'] = df['Type'].map(cls._generic_type)
         else:
+            if not (df['Amount'] < 0).any():
+                # Ne' tipo ne' segni: contare tutto come acquisto va segnalato.
+                df['Notes'] = (cls.VERIFY_TAG + ' ' + df['Notes']).str.strip()
             df['Type'] = df['Amount'].apply(lambda x: 'sell' if x < 0 else 'buy')
         df['Amount'] = df['Amount'].abs()
 
